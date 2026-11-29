@@ -303,14 +303,23 @@ export interface AvatarChatbotProps extends AniaAvatarProps {
   // ===== Wake word =====
   /** Enable on-device wake-word detection (default false). */
   wakeWordEnabled?: boolean;
-  /** URL to the openWakeWord ONNX model. Required when wakeWordEnabled. */
-  wakeWordModelUrl?: string;
-  /** Detection threshold 0..1 (default 0.5). */
+  /**
+   * Wake-word bundle (openwakeword_head_v1, wake-core/1.0): the bundle folder URL, its
+   * manifest.json, or its head .onnx (the sibling manifest.json is read). An array runs
+   * several wake words in OR mode. Required when wakeWordEnabled.
+   */
+  wakeWordModelUrl?: string | string[];
+  /**
+   * Sensitivity 0..1 (default 0.5 = the bundle's calibrated operating point; higher =
+   * easier to trigger, lower = stricter). Shifts the manifest threshold in logit space.
+   */
   wakeWordThreshold?: number;
   /** Path the onnxruntime-web .wasm files are served from (sets ort.env.wasm.wasmPaths). */
   wakeWordWasmPaths?: string;
-  /** Fired when the wake word is detected. Without it, the chat opens + warms TTS. */
-  onWake?: () => void;
+  /** Folder with shared melspectrogram/embedding/silero_vad .onnx when the bundle does not carry them. */
+  wakeWordFrontendBaseUrl?: string;
+  /** Fired when the wake word is detected (with the wake-core event). Without it, the chat opens + warms TTS. */
+  onWake?: (event?: WakeEvent) => void;
   // ===== External control =====
   /** Install an origin-allowlisted window.postMessage command listener. */
   enablePostMessageControl?: boolean;
@@ -1053,7 +1062,7 @@ export interface STTEngine {
 
 export interface WakeWordEngineLike {
   loadModel?: (modelUrl?: string, options?: { wasmPaths?: string }) => Promise<any>;
-  startListening: (config: { threshold: number; onDetect: () => void; onError?: (e: Error) => void; onScore?: (n: number) => void }) => Promise<boolean>;
+  startListening: (config: { threshold?: number; onDetect: (event?: WakeEvent) => void; onError?: (e: Error) => void; onScore?: (n: number) => void }) => Promise<boolean>;
   stopListening: () => void | Promise<void>;
   isModelLoaded?: () => boolean;
   isCurrentlyListening?: () => boolean;
@@ -1140,26 +1149,50 @@ export function usePlugins(options?: UsePluginsOptions): UsePluginsResult;
 
 // ===== Wake Word =====
 
+/** A wake-core detection (spec §8). */
+export interface WakeEvent {
+  wake: string;
+  frame: number;
+  t_s: number;
+  score: number;
+  peak: number;
+  thr_eff: number;
+  verifier?: number;
+  enrollment?: number;
+}
+
 export class WakeWordEngine implements WakeWordEngineLike {
   constructor();
   wasmPaths?: string;
-  loadModel(modelPath: string, options?: { wasmPaths?: string }): Promise<any>;
+  /** `modelPath`: bundle folder / manifest.json / head .onnx URL, or an array (OR mode). */
+  loadModel(modelPath: string | string[], options?: { wasmPaths?: string; frontendBaseUrl?: string; sensitivity?: number }): Promise<any>;
   isModelLoaded(): boolean;
   isCurrentlyListening(): boolean;
-  startListening(config: { threshold: number; onDetect: () => void; onError?: (e: Error) => void; onScore?: (n: number) => void }): Promise<boolean>;
+  getWakeWords(): string[];
+  /** `threshold` = sensitivity 0..1 (0.5 = calibrated point). */
+  startListening(config: { threshold?: number; deviceId?: string; onDetect: (event: WakeEvent) => void; onError?: (e: Error) => void; onScore?: (n: number) => void }): Promise<boolean>;
   stopListening(): Promise<void>;
   dispose(): Promise<void>;
 }
 
 export function getWakeWordEngine(): WakeWordEngine;
 export function isWakeWordSupported(): Promise<boolean>;
+/** True when a usable wake-word bundle manifest is served at `url` (never throws). */
+export function probeWakeBundle(url: string): Promise<boolean>;
+export class WakeModelMissingError extends Error {
+  code: 'WAKE_MODEL_MISSING';
+  url: string;
+}
 
 export interface UseWakeWordOptions {
   enabled?: boolean;
-  modelUrl?: string | null;
+  /** Bundle folder / manifest.json / head .onnx URL; an array = OR mode. */
+  modelUrl?: string | string[] | null;
+  /** Sensitivity 0..1 (0.5 = calibrated point). */
   threshold?: number;
   wasmPaths?: string;
-  onWake?: () => void;
+  frontendBaseUrl?: string;
+  onWake?: (event?: WakeEvent) => void;
   onError?: (error: Error) => void;
   onScore?: (score: number) => void;
 }

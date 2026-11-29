@@ -259,6 +259,7 @@ const AvatarChatbotWidget = ({
   wakeWordModelUrl = null,
   wakeWordThreshold = 0.5,
   wakeWordWasmPaths = undefined,
+  wakeWordFrontendBaseUrl = undefined,
   onWake = null,
   // ---- External control (postMessage) ----
   enablePostMessageControl = false,
@@ -962,12 +963,13 @@ const AvatarChatbotWidget = ({
   }, [ensurePiperPreload]);
 
   useWakeWord({
-    enabled: wakeWordEnabled && !!wakeWordModelUrl,
+    enabled: wakeWordEnabled && !!(Array.isArray(wakeWordModelUrl) ? wakeWordModelUrl.length : wakeWordModelUrl),
     modelUrl: wakeWordModelUrl,
     threshold: wakeWordThreshold,
     wasmPaths: wakeWordWasmPaths,
-    onWake: () => {
-      if (onWake) onWake();
+    frontendBaseUrl: wakeWordFrontendBaseUrl,
+    onWake: (ev) => {
+      if (onWake) onWake(ev);
       else if (wakeTriggerRef.current) wakeTriggerRef.current();
     },
     onError: (err) => console.warn('[AvatarChatbot] Wake word error:', err),

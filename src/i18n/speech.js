@@ -34,7 +34,7 @@ export function pickByLocale(map, locale) {
   return key === undefined ? undefined : map[key];
 }
 
-// Piper voices are named after their language: pt_BR-nanda-medium.onnx.
+// Piper voices are named after their language: pt_BR-faber-medium.onnx.
 function modelLanguage(modelUrl) {
   const match = /(?:^|\/)([a-z]{2})_[A-Z]{2}[-.]/.exec(String(modelUrl || ''));
   return match ? match[1] : null;

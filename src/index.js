@@ -41,7 +41,7 @@ export {
 // non-React wrappers (vue/svelte/angular/wc) share ONE implementation of the
 // algorithm instead of each re-porting it from the desktop player.
 export { LipSyncDsp, LipAnimator, findClosedFrame } from './lip-sync/index.js';
-export { WakeWordEngine, getWakeWordEngine, isWakeWordSupported } from './services/wake-word.js';
+export { WakeWordEngine, getWakeWordEngine, isWakeWordSupported, probeWakeBundle, WakeModelMissingError } from './services/wake-word.js';
 
 // Plugin architecture
 export { PluginRegistry, getDefaultRegistry } from './plugins/plugin-registry.js';

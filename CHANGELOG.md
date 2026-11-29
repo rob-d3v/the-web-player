@@ -2,6 +2,20 @@
 
 All notable changes to `ania-avatar-react` are documented here.
 
+## 1.22.0 — 2026-11-29
+
+### Added
+- **Wake word on wake-core/1.0** ("ok Ania" in the browser). `wake-word.js` ran a single ONNX over float audio, so an `openwakeword_head_v1` bundle (what training delivers) never worked there. The engine is now `src/services/wake-core.js`, a JS port of the reference runtime: mel with 480 samples of context on every 80 ms block (silence included), fixed `runtime_contract` gain with no AGC, Silero VAD with voice hold, threshold that adapts to background noise and music, confirmation plus peak margin, `verifier.onnx`, refractory period, and OR mode with several wake words.
+- Capture in `src/services/wake-mic.js`: AudioWorklet (ScriptProcessor only as a fallback), browser AEC/NS/AGC off, own resampling when the browser does not give 16 kHz, an ordered queue that never drops a block. Nothing is played on the speaker.
+- Props are kept. `wakeWordModelUrl` now points at the bundle (folder, `manifest.json` or the head `.onnx`) and accepts a list (OR mode). `wakeWordThreshold` is a sensitivity: 0.5 is the bundle's calibrated point, higher fires more easily. New optional prop `wakeWordFrontendBaseUrl` for the shared front-ends and Silero. `onWake` receives the event (`wake`, `t_s`, `score`, ...). New exports: `probeWakeBundle`, `WakeModelMissingError`.
+- Tests: `examples/test-wake-core-parity.mjs` matches the reference golden streams (7 clips x 4 cases, OR included) on onnxruntime-node and onnxruntime-web; `examples/test-wake-core-logic.mjs` covers OR, verifier, refractory, margin, VAD and the adaptive threshold. Both run in `npm test` (parity prints SKIP when the fixtures are not on the machine).
+
+### Fixed
+- The `ai` chatbot template pointed its Piper voice at the Nanda model, which is no longer served (404). It now uses Faber from `rhasspy/piper-voices`, same as the Ania site.
+
+### Unchanged
+- Idle ping-pong and the visibility pause from 1.21.0 (runtime ext `2.2.0-pingpong`). Apps that do not set `enableWakeWord` see no difference.
+
 ## 1.21.0 — 2026-11-29
 
 ### Fixed

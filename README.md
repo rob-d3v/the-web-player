@@ -340,13 +340,18 @@ The ambient ID filter does not restrict greeting selection.
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
 | `wakeWordEnabled` | `boolean` | `false` | Enable on-device wake-word detection |
-| `wakeWordModelUrl` | `string` | - | URL to the openWakeWord ONNX model (required) |
-| `wakeWordThreshold` | `number` | `0.5` | Detection threshold (0-1) |
+| `wakeWordModelUrl` | `string \| string[]` | - | Wake-word bundle (`openwakeword_head_v1`): folder URL, its `manifest.json`, or its head `.onnx`. An array runs several wake words in OR mode (required) |
+| `wakeWordThreshold` | `number` | `0.5` | Sensitivity 0..1. `0.5` = the bundle's calibrated operating point; higher triggers more easily |
 | `wakeWordWasmPaths` | `string` | - | Path the onnxruntime-web `.wasm` files are served from |
-| `onWake` | `() => void` | - | Fired on detection. Without it, the chat opens + warms TTS |
+| `wakeWordFrontendBaseUrl` | `string` | - | Folder with the shared `melspectrogram.onnx`, `embedding_model.onnx` and `silero_vad.onnx` when the bundle does not carry them |
+| `onWake` | `(event) => void` | - | Fired on detection with `{ wake, t_s, score, peak, thr_eff }`. Without it, the chat opens + warms TTS |
 
 > Wake word requires the optional peer dependency `onnxruntime-web`. If it is
 > not installed the feature degrades gracefully (no wake word, no crash).
+> Since 1.22.0 the engine is wake-core/1.0 (`src/services/wake-core.js`), the same streaming
+> decision as the Ania Player and the Android app: mel on every 80 ms block, no AGC,
+> browser echo cancellation / noise suppression / auto gain off, Silero VAD,
+> adaptive threshold, verifier and refractory, all read from the bundle manifest.
 
 #### External Control Props (new in 1.4)
 
@@ -744,17 +749,18 @@ setActive('tts', 'tts-piper');
 
 ### `useWakeWord(options)` (new in 1.4)
 
-On-device wake-word detection (openWakeWord on `onnxruntime-web`).
+On-device wake-word detection (wake-core/1.0 on `onnxruntime-web`).
 
 ```jsx
 import { useWakeWord } from 'ania-avatar-react';
 
 const { isListening, isLoaded, score, error } = useWakeWord({
   enabled: true,
-  modelUrl: '/models/hey_ania.onnx',
-  threshold: 0.5,
-  wasmPaths: '/',                 // where ort .wasm files are served
-  onWake: () => console.log('wake!'),
+  modelUrl: '/models/wakeword/ok_ania',   // bundle folder (or [a, b] for OR mode)
+  frontendBaseUrl: '/models/wakeword',     // shared front-ends + silero_vad.onnx
+  threshold: 0.5,                          // sensitivity; 0.5 = calibrated point
+  wasmPaths: '/',                          // where ort .wasm files are served
+  onWake: (ev) => console.log('wake!', ev.wake),
 });
 ```
 

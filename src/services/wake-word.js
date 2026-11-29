@@ -1,19 +1,26 @@
 /**
- * Wake-word detection engine — browser port of the Avatar Chrome extension's
- * `wake-word-engine.ts` (openWakeWord chain on onnxruntime-web).
+ * Wake-word engine for ania-avatar-react — wake-core/1.0 on onnxruntime-web.
  *
- * Pipeline: getUserMedia(16 kHz mono) -> ScriptProcessor frames of 1280
- * samples (80 ms) -> buffer 12 frames (~960 ms) -> single ONNX inference ->
- * max output score; fire onDetect when score > threshold.
+ * Runs an `openwakeword_head_v1` bundle (frozen melspectrogram + embedding
+ * front-ends, per-phrase head, optional verifier.onnx, Silero VAD) with the
+ * same streaming decision as the Ania Player and the Android app (wake-core/1.0
+ * spec). The old engine here ran ONE raw
+ * ONNX on float audio — a head_v1 bundle never worked with it.
+ *
+ * `modelUrl` is a bundle reference: the bundle folder, its manifest.json, or
+ * its head .onnx (the sibling manifest.json is read). Pass an array for OR
+ * mode with several wake words ("ok niva" + "ok ania"). Front-ends and Silero
+ * are looked up inside the bundle, then in `frontendBaseUrl`.
+ *
+ * `threshold` is now a SENSITIVITY knob (0..1, default 0.5 = the bundle's
+ * calibrated operating point; higher = easier to trigger). The real
+ * threshold, confirm frames, margin, VAD and cooldown come from the manifest.
  *
  * onnxruntime-web is an OPTIONAL peer dependency and is imported LAZILY. If it
  * is not installed, loadModel() rejects with a clear, swallow-able error and
  * the hook degrades gracefully (no wake word, rest of the app unaffected).
  */
-
-const SAMPLE_RATE = 16000;
-const FRAME_SIZE = 1280; // 80 ms at 16 kHz
-const FRAMES_PER_INFERENCE = 12; // ~960 ms
+import { WakeCoreListener, probeWakeBundle, WakeModelMissingError } from './wake-mic.js';
 
 let ortPromise = null;
 /** Lazy-load onnxruntime-web exactly once. Resolves to the ort module. */
@@ -33,156 +40,89 @@ const loadOrt = () => {
 
 export class WakeWordEngine {
   constructor() {
-    this.session = null;
-    this.audioContext = null;
-    this.stream = null;
-    this.processor = null;
-    this.source = null;
-    this.isListening = false;
-    this.threshold = 0.5;
+    this.listener = new WakeCoreListener();
+    this.loadedKey = null;
     this.onDetect = null;
     this.onError = null;
     this.onScore = null;
-    this.audioBuffer = [];
     /** Optional path where the ort .wasm files are served from. */
     this.wasmPaths = undefined;
   }
 
   /**
-   * Load the ONNX wake-word model.
-   * @param {string} modelPath URL to the .onnx model
-   * @param {{ wasmPaths?: string }} [options]
+   * Load a wake-word bundle (or several, OR mode).
+   * @param {string|string[]} modelUrl bundle folder / manifest.json / head .onnx URL(s)
+   * @param {{ wasmPaths?: string, frontendBaseUrl?: string, sensitivity?: number }} [options]
    */
-  async loadModel(modelPath, options = {}) {
+  async loadModel(modelUrl, options = {}) {
     const ort = await loadOrt();
     if (options.wasmPaths !== undefined) this.wasmPaths = options.wasmPaths;
     if (this.wasmPaths !== undefined) ort.env.wasm.wasmPaths = this.wasmPaths;
     // single-thread WASM avoids the SAB / COOP-COEP requirement (same as Piper)
     try { ort.env.wasm.numThreads = 1; } catch (e) {}
-
-    this.session = await ort.InferenceSession.create(modelPath, {
-      executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all',
-    });
-    return this.session;
+    const bundles = Array.isArray(modelUrl) ? modelUrl : [modelUrl];
+    const key = JSON.stringify([bundles, options.frontendBaseUrl || null]);
+    if (this.loadedKey !== key) {
+      this.loadedKey = null;
+      await this.listener.load({
+        ort,
+        bundles,
+        frontendBaseUrl: options.frontendBaseUrl,
+        sensitivity: options.sensitivity,
+      });
+      this.loadedKey = key;
+    } else if (options.sensitivity !== undefined) {
+      this.listener.setSensitivity(options.sensitivity);
+    }
+    return this.listener.core;
   }
 
   isModelLoaded() {
-    return this.session !== null;
+    return this.loadedKey !== null;
   }
 
   isCurrentlyListening() {
-    return this.isListening;
+    return this.listener.isListening();
+  }
+
+  /** Names of the loaded wake words (OR mode = several). */
+  getWakeWords() {
+    return this.listener.core ? this.listener.core.names : [];
   }
 
   /**
    * Start mic capture + inference loop.
-   * @param {{ threshold:number, onDetect:()=>void, onError?:(e:Error)=>void, onScore?:(n:number)=>void }} config
+   * @param {{ threshold?:number, deviceId?:string, onDetect:(ev)=>void, onError?:(e:Error)=>void, onScore?:(n:number)=>void }} config
+   *   `threshold` = sensitivity 0..1 (0.5 = calibrated point).
    * @returns {Promise<boolean>}
    */
-  async startListening(config) {
-    if (this.isListening) return true;
-    if (!this.session) {
+  async startListening(config = {}) {
+    if (this.listener.isListening()) return true;
+    if (!this.isModelLoaded()) {
       const err = new Error('Wake-word model not loaded. Call loadModel() first.');
       if (config.onError) config.onError(err);
       return false;
     }
-
-    this.threshold = config.threshold ?? 0.5;
+    if (config.threshold !== undefined) this.listener.setSensitivity(config.threshold);
     this.onDetect = config.onDetect || null;
     this.onError = config.onError || null;
     this.onScore = config.onScore || null;
-
-    try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          sampleRate: SAMPLE_RATE,
-          echoCancellation: true,
-          noiseSuppression: true,
-        },
-      });
-
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      this.audioContext = new Ctx({ sampleRate: SAMPLE_RATE });
-      this.source = this.audioContext.createMediaStreamSource(this.stream);
-      this.processor = this.audioContext.createScriptProcessor(FRAME_SIZE, 1, 1);
-
-      this.processor.onaudioprocess = async (e) => {
-        if (!this.isListening) return;
-        const input = e.inputBuffer.getChannelData(0);
-        this.audioBuffer.push(new Float32Array(input));
-
-        if (this.audioBuffer.length >= FRAMES_PER_INFERENCE) {
-          const full = this._concat(this.audioBuffer);
-          this.audioBuffer = [];
-          try {
-            const score = await this._inference(full);
-            if (this.onScore) this.onScore(score);
-            if (score > this.threshold && this.onDetect) this.onDetect(score);
-          } catch (err) {
-            if (this.onError) this.onError(err);
-          }
-        }
-      };
-
-      this.source.connect(this.processor);
-      this.processor.connect(this.audioContext.destination);
-      this.isListening = true;
-      return true;
-    } catch (err) {
-      if (this.onError) this.onError(err);
-      await this.stopListening();
-      return false;
-    }
+    return this.listener.start({
+      deviceId: config.deviceId,
+      onWake: (ev) => { if (this.onDetect) this.onDetect(ev); },
+      onScore: (s) => { if (this.onScore) this.onScore(s); },
+      onError: (e) => { if (this.onError) this.onError(e); },
+    });
   }
 
   async stopListening() {
-    this.isListening = false;
-    if (this.processor) {
-      try { this.processor.disconnect(); } catch (e) {}
-      this.processor.onaudioprocess = null;
-      this.processor = null;
-    }
-    if (this.source) {
-      try { this.source.disconnect(); } catch (e) {}
-      this.source = null;
-    }
-    if (this.audioContext) {
-      try { await this.audioContext.close(); } catch (e) {}
-      this.audioContext = null;
-    }
-    if (this.stream) {
-      this.stream.getTracks().forEach((t) => t.stop());
-      this.stream = null;
-    }
-    this.audioBuffer = [];
+    this.listener.stop();
   }
 
   async dispose() {
-    await this.stopListening();
-    this.session = null;
-  }
-
-  _concat(buffers) {
-    const total = buffers.reduce((s, b) => s + b.length, 0);
-    const out = new Float32Array(total);
-    let offset = 0;
-    for (const b of buffers) { out.set(b, offset); offset += b.length; }
-    return out;
-  }
-
-  async _inference(audio) {
-    const ort = await loadOrt();
-    const tensor = new ort.Tensor('float32', audio, [1, audio.length]);
-    const feeds = {};
-    feeds[this.session.inputNames[0]] = tensor;
-    const results = await this.session.run(feeds);
-    const output = results[this.session.outputNames[0]];
-    const data = output.data;
-    let max = 0;
-    for (let i = 0; i < data.length; i++) if (data[i] > max) max = data[i];
-    return max;
+    this.listener.dispose();
+    this.listener = new WakeCoreListener();
+    this.loadedKey = null;
   }
 }
 
@@ -197,3 +137,5 @@ export const getWakeWordEngine = () => {
 export const isWakeWordSupported = async () => {
   try { await loadOrt(); return true; } catch (e) { return false; }
 };
+
+export { probeWakeBundle, WakeModelMissingError };

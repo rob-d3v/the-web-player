@@ -13694,7 +13694,7 @@ const AniaAvatarPlayer = forwardRef(({
     setIsLoaded(false);
     setError(null);
     playbackBasisRef.current = null;
-    import("./player-adapter-Dkm2YWL9.js").then(async ({ create3DPlayerAdapter }) => {
+    import("./player-adapter-DkO8JCTU.js").then(async ({ create3DPlayerAdapter }) => {
       var _a2, _b;
       if (cancelled || !containerRef.current) return;
       adapter = create3DPlayerAdapter(containerRef.current, {
@@ -17516,9 +17516,946 @@ const usePlugins = ({
     getByKind: (kind) => registry.getByKind(kind)
   };
 };
-const SAMPLE_RATE = 16e3;
-const FRAME_SIZE = 1280;
-const FRAMES_PER_INFERENCE = 12;
+const SR = 16e3;
+const CHUNK = 1280;
+const MEL_CONTEXT = 480;
+const MEL_WINDOW = 76;
+const MEL_STEP = 8;
+const MEL_BINS = 32;
+const EMB_DIM = 96;
+const VAD_WIN = 512;
+const VAD_CTX = 64;
+const BG_HISTORY = 125;
+const BG_PERCENTILE = 20;
+const TONAL_LAG = 20;
+const TONAL_SPAN = 25;
+const EPS_RMS = 1;
+const DEFAULT_RUNTIME = Object.freeze({
+  input_dtype: "int16",
+  chunk_ms: 80,
+  apply_agc: false,
+  fixed_gain_db: 0,
+  dc_removal: "none",
+  extra_margin: 0
+});
+const DEFAULT_DECISION = Object.freeze({
+  peak_margin: 0,
+  vad: { enabled: false, model: "models/silero_vad.onnx", speech_prob_min: 0.5, hold_frames: 16, min_voiced_frames: 1 },
+  energy_gate: {
+    enabled: false,
+    window_frames: 16,
+    peak_min_rms: 120,
+    peak_bg_k: 8,
+    voiced_min_rms: 40,
+    voiced_bg_k: 3,
+    min_voiced_frames: 4
+  },
+  adaptive: {
+    enabled: false,
+    bg_ref_dbfs: -50,
+    bg_span_db: 20,
+    bg_logit_boost: 0,
+    steady_lo_db: 2,
+    steady_hi_db: 5,
+    tonal_min_dbfs: -60,
+    tonal_logit_boost: 0,
+    max_threshold: 0.99995
+  },
+  on_verifier_reject: "reset"
+});
+const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+function deepMerge(base, over) {
+  const out = JSON.parse(JSON.stringify(base));
+  if (!isObj(over)) return out;
+  for (const [k, v] of Object.entries(over)) {
+    if (isObj(v) && isObj(out[k])) out[k] = deepMerge(out[k], v);
+    else out[k] = isObj(v) || Array.isArray(v) ? JSON.parse(JSON.stringify(v)) : v;
+  }
+  return out;
+}
+function logit(p) {
+  const q = Math.min(Math.max(Number(p), 1e-7), 1 - 1e-7);
+  return Math.log(q / (1 - q));
+}
+function sigmoid(z) {
+  return 1 / (1 + Math.exp(-z));
+}
+const clip01 = (v) => Math.min(Math.max(v, 0), 1);
+function percentile(values, pct) {
+  const v = Array.from(values, Number).sort((a, b) => a - b);
+  if (!v.length) return 0;
+  const k = (v.length - 1) * (pct / 100);
+  const lo2 = Math.floor(k);
+  const hi2 = Math.ceil(k);
+  if (lo2 === hi2) return v[lo2];
+  return v[lo2] + (v[hi2] - v[lo2]) * (k - lo2);
+}
+function stdPop(values) {
+  const n = values.length;
+  if (!n) return 0;
+  let m = 0;
+  for (const x of values) m += x;
+  m /= n;
+  let s = 0;
+  for (const x of values) s += (x - m) * (x - m);
+  return Math.sqrt(s / n);
+}
+const basename = (p) => String(p).split(/[\\/]/).pop();
+const firstDefined = (...xs) => xs.find((x) => x !== void 0 && x !== null);
+function normalizeManifest(raw) {
+  if (!isObj(raw)) throw new Error("wake-core: manifest is not an object");
+  const head = raw.head_model || raw.head;
+  if (!head) throw new Error("wake-core: manifest without head_model/head");
+  const fe = raw.frontend || raw.frontEnds || {};
+  const name = raw.model_name || raw.phrase || basename(head).replace(/\.onnx$/i, "").replace("_head", "");
+  const m = { ...raw };
+  Object.assign(m, {
+    model_name: name,
+    wake_word: raw.wake_word || raw.phrase || name,
+    head_model: head,
+    frontend: {
+      melspectrogram: fe.melspectrogram || "models/melspectrogram.onnx",
+      embedding: fe.embedding || "models/embedding_model.onnx"
+    },
+    embedding_window: parseInt(firstDefined(raw.embedding_window, raw.headWindow) || 16, 10),
+    frame_ms: parseInt(firstDefined(raw.frame_ms, raw.frameMs) || 80, 10),
+    sample_rate: parseInt(firstDefined(raw.sample_rate, raw.sampleRate) || SR, 10),
+    threshold: Number(firstDefined(raw.threshold, 0.5)),
+    confirm_frames: parseInt(firstDefined(raw.confirm_frames, raw.confirmFrames, 1), 10),
+    cooldown_ms: parseInt(firstDefined(raw.cooldown_ms, raw.cooldownMs, 3e3), 10)
+  });
+  m.runtime_contract = deepMerge(DEFAULT_RUNTIME, raw.runtime_contract);
+  m.decision = deepMerge(DEFAULT_DECISION, raw.decision);
+  if (m.sample_rate !== SR || m.frame_ms !== 80) {
+    throw new Error(`${name}: wake-core requires 16 kHz / 80 ms`);
+  }
+  return m;
+}
+function applyOverrides(man, overrides) {
+  if (!overrides) return man;
+  const m = { ...man };
+  m.runtime_contract = deepMerge(m.runtime_contract, overrides.runtime_contract);
+  m.decision = deepMerge(m.decision, overrides.decision);
+  for (const k of ["threshold", "confirm_frames", "cooldown_ms"]) {
+    if (k in overrides) m[k] = overrides[k];
+  }
+  return m;
+}
+async function runFirst(ort2, sess, input, dims) {
+  const out = await sess.run({ [sess.inputNames[0]]: new ort2.Tensor("float32", input, dims) });
+  return out[sess.outputNames[0]].data;
+}
+class SileroVAD {
+  constructor(ort2, session) {
+    this.ort = ort2;
+    this.sess = session;
+    this.reset();
+  }
+  reset() {
+    this.state = new Float32Array(2 * 1 * 128);
+    this.ctx = new Float32Array(VAD_CTX);
+    this.buf = new Float32Array(0);
+    this.last = 0;
+  }
+  async push(xFloat) {
+    const ort2 = this.ort;
+    const merged = new Float32Array(this.buf.length + xFloat.length);
+    merged.set(this.buf, 0);
+    merged.set(xFloat, this.buf.length);
+    let off = 0;
+    const probs = [];
+    while (merged.length - off >= VAD_WIN) {
+      const inp = new Float32Array(VAD_CTX + VAD_WIN);
+      inp.set(this.ctx, 0);
+      inp.set(merged.subarray(off, off + VAD_WIN), VAD_CTX);
+      const out = await this.sess.run({
+        input: new ort2.Tensor("float32", inp, [1, VAD_CTX + VAD_WIN]),
+        state: new ort2.Tensor("float32", this.state, [2, 1, 128]),
+        sr: new ort2.Tensor("int64", BigInt64Array.from([BigInt(SR)]), [])
+      });
+      const [probName, stateName] = this.sess.outputNames;
+      this.state = Float32Array.from(out[stateName].data);
+      this.ctx = inp.slice(inp.length - VAD_CTX);
+      off += VAD_WIN;
+      probs.push(Number(out[probName].data[0]));
+    }
+    this.buf = merged.slice(off);
+    if (probs.length) this.last = Math.max(...probs);
+    return this.last;
+  }
+}
+function makeFeatures(index, rmsHist, lvlHist, vadHist, vadP, emb) {
+  const rms = rmsHist[rmsHist.length - 1];
+  const bg2 = Math.max(percentile(rmsHist.slice(-BG_HISTORY), BG_PERCENTILE), EPS_RMS);
+  const n = lvlHist.length;
+  const tw = n > TONAL_LAG ? lvlHist.slice(Math.max(0, n - (TONAL_LAG + TONAL_SPAN)), n - TONAL_LAG) : [];
+  const steady = tw.length >= 2 ? stdPop(tw) : 99;
+  return {
+    index,
+    rms,
+    level_db: lvlHist[n - 1],
+    bg_rms: bg2,
+    bg_db: 20 * Math.log10(bg2 / 32768),
+    steady_db: steady,
+    vad_prob: vadP,
+    emb,
+    // array of Float32Array(96), newest last, or null during warm-up
+    rms_hist: rmsHist,
+    vad_hist: vadHist
+  };
+}
+class StreamFrontend {
+  constructor(ort2, { mel, emb, vad = null }, runtime, embKeep = 32) {
+    this.ort = ort2;
+    this.mel = mel;
+    this.embS = emb;
+    this.rt = { ...runtime };
+    this.gain = 10 ** (Number(this.rt.fixed_gain_db || 0) / 20);
+    this.vad = vad ? new SileroVAD(ort2, vad) : null;
+    this.embKeep = Math.max(16, embKeep | 0);
+    this.reset();
+  }
+  reset() {
+    this.k = 0;
+    this.ctx = new Float32Array(MEL_CONTEXT);
+    this.melRing = new Float32Array(0);
+    this.embRing = [];
+    this.rmsHist = [];
+    this.lvlHist = [];
+    this.vadHist = [];
+    this.agcGain = 1;
+    if (this.vad) this.vad.reset();
+  }
+  /**
+   * One block of exactly 1280 samples in int16 SCALE (Int16Array, or a float
+   * array already multiplied by 32767 — never float in [-1,1]).
+   */
+  async push(chunk) {
+    if (!chunk || chunk.length !== CHUNK) {
+      throw new Error(`wake-core: block of ${chunk ? chunk.length : 0} samples; the contract is ${CHUNK}`);
+    }
+    const x = new Float64Array(CHUNK);
+    for (let i = 0; i < CHUNK; i += 1) x[i] = chunk[i];
+    if (this.rt.dc_removal === "chunk_mean") {
+      let mean = 0;
+      for (let i = 0; i < CHUNK; i += 1) mean += x[i];
+      mean /= CHUNK;
+      for (let i = 0; i < CHUNK; i += 1) x[i] -= mean;
+    }
+    let ss2 = 0;
+    for (let i = 0; i < CHUNK; i += 1) ss2 += x[i] * x[i];
+    const rms = Math.sqrt(ss2 / CHUNK);
+    let g = this.gain;
+    if (this.rt.apply_agc) {
+      const tgt = Math.min(Math.max(1500 / (rms + 1e-9), 1 / 8), 8);
+      this.agcGain = 0.9 * this.agcGain + 0.1 * tgt;
+      g *= this.agcGain;
+    }
+    const y = new Float32Array(CHUNK);
+    for (let i = 0; i < CHUNK; i += 1) {
+      const v = x[i] * g;
+      y[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+    }
+    const melIn = new Float32Array(MEL_CONTEXT + CHUNK);
+    melIn.set(this.ctx, 0);
+    melIn.set(y, MEL_CONTEXT);
+    this.ctx = y.slice(CHUNK - MEL_CONTEXT);
+    const specRaw = await runFirst(this.ort, this.mel, melIn, [1, melIn.length]);
+    const spec = new Float32Array(specRaw.length);
+    for (let i = 0; i < spec.length; i += 1) spec[i] = specRaw[i] / 10 + 2;
+    const keepFrames = MEL_WINDOW + 2 * MEL_STEP;
+    const ring = new Float32Array(this.melRing.length + spec.length);
+    ring.set(this.melRing, 0);
+    ring.set(spec, this.melRing.length);
+    const frames = ring.length / MEL_BINS;
+    this.melRing = frames > keepFrames ? ring.slice((frames - keepFrames) * MEL_BINS) : ring;
+    if (this.melRing.length / MEL_BINS >= MEL_WINDOW) {
+      const w = this.melRing.slice(this.melRing.length - MEL_WINDOW * MEL_BINS);
+      const e = await runFirst(this.ort, this.embS, w, [1, MEL_WINDOW, MEL_BINS, 1]);
+      this.embRing.push(Float32Array.from(e.subarray(e.length - EMB_DIM)));
+      if (this.embRing.length > this.embKeep) this.embRing.splice(0, this.embRing.length - this.embKeep);
+    }
+    let vadP = null;
+    if (this.vad) {
+      const yv = new Float32Array(CHUNK);
+      for (let i = 0; i < CHUNK; i += 1) yv[i] = y[i] / 32768;
+      vadP = await this.vad.push(yv);
+    }
+    const lvl = 20 * Math.log10(Math.max(rms, EPS_RMS) / 32768);
+    this.rmsHist.push(rms);
+    this.lvlHist.push(lvl);
+    this.vadHist.push(vadP != null ? vadP : 0);
+    const keep = Math.max(BG_HISTORY, TONAL_LAG + TONAL_SPAN);
+    if (this.rmsHist.length > keep) {
+      const cut = this.rmsHist.length - keep;
+      this.rmsHist.splice(0, cut);
+      this.lvlHist.splice(0, cut);
+      this.vadHist.splice(0, cut);
+    }
+    const f = makeFeatures(
+      this.k,
+      this.rmsHist,
+      this.lvlHist,
+      this.vadHist,
+      vadP,
+      this.embRing.length >= 16 ? this.embRing : null
+    );
+    this.k += 1;
+    return f;
+  }
+}
+function stackWindow(emb, window2) {
+  const rows = emb.slice(-window2);
+  const out = new Float32Array(rows.length * EMB_DIM);
+  rows.forEach((r, i) => out.set(r, i * EMB_DIM));
+  return { data: out, n: rows.length };
+}
+class OnnxVerifier {
+  constructor(ort2, session, threshold, window2 = 24) {
+    this.ort = ort2;
+    this.sess = session;
+    this.threshold = Number(threshold);
+    this.window = window2 | 0;
+  }
+  async score(emb) {
+    const { data, n } = stackWindow(emb, this.window);
+    const out = await runFirst(this.ort, this.sess, data, [1, n, EMB_DIM]);
+    return Number(out[0]);
+  }
+}
+class EnrollmentVerifier {
+  constructor(d, threshold) {
+    this.window = d.window | 0;
+    this.mean = d.mean;
+    this.scale = d.scale;
+    this.w = d.w;
+    this.b = Number(d.b);
+    this.threshold = Number(threshold != null ? threshold : d.threshold);
+  }
+  async score(emb) {
+    const { data } = stackWindow(emb, this.window);
+    let z = this.b;
+    for (let i = 0; i < data.length; i += 1) z += (data[i] - this.mean[i]) / this.scale[i] * this.w[i];
+    return sigmoid(z);
+  }
+}
+class WakeDecider {
+  constructor(ort2, man, head, { verifier = null, enrollment = null, thresholdShift = 0 } = {}) {
+    this.ort = ort2;
+    this.man = man;
+    this.name = man.model_name;
+    this.head = head;
+    this.win = man.embedding_window | 0;
+    this.baseThr = Number(man.threshold);
+    this.setThresholdShift(thresholdShift);
+    this.cf = Math.max(1, man.confirm_frames | 0);
+    this.cooldownFrames = Math.round((man.cooldown_ms | 0) / 80);
+    this.d = man.decision;
+    this.verifier = verifier;
+    this.enrollment = enrollment;
+    this.reset();
+  }
+  /** Sensitivity shift (host knob): moves the operating point in logit space. 0 = manifest point. */
+  setThresholdShift(shift) {
+    this.thr = shift ? sigmoid(logit(this.baseThr) + shift) : this.baseThr;
+  }
+  reset() {
+    this.run = 0;
+    this.peak = 0;
+  }
+  async headScore(emb) {
+    if (!emb || emb.length < this.win) return null;
+    if (typeof this.head.score === "function") return this.head.score(emb.slice(-this.win));
+    const { data } = stackWindow(emb, this.win);
+    const out = await runFirst(this.ort, this.head, data, [1, this.win, EMB_DIM]);
+    return Number(out[0]);
+  }
+  thresholdEff(f) {
+    const a = this.d.adaptive;
+    if (!a || !a.enabled) return this.thr;
+    let boost = 0;
+    if (a.bg_logit_boost) {
+      boost += a.bg_logit_boost * clip01((f.bg_db - a.bg_ref_dbfs) / a.bg_span_db);
+    }
+    if (a.tonal_logit_boost) {
+      const lo2 = a.steady_lo_db;
+      const hi2 = a.steady_hi_db;
+      const steady = clip01((hi2 - f.steady_db) / (hi2 - lo2));
+      const loud = clip01((f.bg_db - a.tonal_min_dbfs) / 10);
+      boost += a.tonal_logit_boost * steady * loud;
+    }
+    return Math.min(sigmoid(logit(this.thr) + boost), Number(a.max_threshold != null ? a.max_threshold : 0.99995));
+  }
+  gate(f) {
+    const v = this.d.vad;
+    if (v && v.enabled) {
+      if (f.vad_prob == null) throw new Error("decision.vad enabled and the front-end has no VAD");
+      const h = v.hold_frames | 0;
+      const min2 = Number(v.speech_prob_min);
+      let voiced = 0;
+      for (const p of f.vad_hist.slice(-h)) if (p >= min2) voiced += 1;
+      if (voiced < Math.max(1, v.min_voiced_frames | 0)) return false;
+    }
+    const e = this.d.energy_gate;
+    if (e && e.enabled) {
+      const w = f.rms_hist.slice(-(e.window_frames | 0));
+      const peak = w.length ? Math.max(...w) : 0;
+      const vthr = Math.max(Number(e.voiced_min_rms), f.bg_rms * Number(e.voiced_bg_k));
+      let voiced = 0;
+      for (const r of w) if (r > vthr) voiced += 1;
+      if (!(peak >= Math.max(Number(e.peak_min_rms), f.bg_rms * Number(e.peak_bg_k)) && voiced >= (e.min_voiced_frames | 0))) return false;
+    }
+    return true;
+  }
+  margin(thrEff) {
+    const pm = this.d.peak_margin;
+    if (isObj(pm)) {
+      return Math.min(Number(pm.max != null ? pm.max : 0.1), (1 - thrEff) * Number(pm.frac != null ? pm.frac : 0.5));
+    }
+    return Number(pm || 0);
+  }
+  /** Advance the state machine with an already computed score. */
+  stepScore(score, f, muted) {
+    const r = { score, thr: this.thr, thr_eff: this.thr, gate: false, run: 0, cand: false };
+    if (score == null) {
+      this.reset();
+      return r;
+    }
+    const te2 = this.thresholdEff(f);
+    const g = this.gate(f);
+    r.thr_eff = te2;
+    r.gate = g;
+    if (muted) {
+      this.reset();
+      return r;
+    }
+    if (score >= te2 && g) {
+      this.run += 1;
+      this.peak = Math.max(this.peak, score);
+      if (this.run >= this.cf && this.peak >= te2 + this.margin(te2)) r.cand = true;
+    } else {
+      this.reset();
+    }
+    r.run = this.run;
+    r.peak = this.peak;
+    return r;
+  }
+  async verify(emb) {
+    const info = {};
+    if (this.verifier) {
+      const v = await this.verifier.score(emb);
+      info.verifier = v;
+      if (v < this.verifier.threshold) return [false, info];
+    }
+    if (this.enrollment) {
+      const e = await this.enrollment.score(emb);
+      info.enrollment = e;
+      if (e < this.enrollment.threshold) return [false, info];
+    }
+    return [true, info];
+  }
+}
+const trimSlash = (s) => String(s || "").replace(/[\\/]+$/, "");
+function fileCandidates(base, rel, extraDirs = []) {
+  const name = basename(rel);
+  if (/^(https?:|blob:|data:|\/)/i.test(rel)) return [rel];
+  const b = trimSlash(base);
+  const out = [`${b}/${rel}`, `${b}/models/${name}`, `${b}/${name}`];
+  for (const d of extraDirs) {
+    if (!d) continue;
+    out.push(`${trimSlash(d)}/${name}`, `${trimSlash(d)}/models/${name}`);
+  }
+  return [...new Set(out)];
+}
+function makeSessionLoader(ort2, { create, sessionOptions } = {}) {
+  const cache = /* @__PURE__ */ new Map();
+  const make = create || ((url) => ort2.InferenceSession.create(url, sessionOptions || {}));
+  return async function load(candidates, what) {
+    const errors = [];
+    for (const url of candidates) {
+      if (cache.has(url)) return { url, session: await cache.get(url) };
+      const p = Promise.resolve().then(() => make(url));
+      cache.set(url, p);
+      try {
+        const session = await p;
+        return { url, session };
+      } catch (e) {
+        cache.delete(url);
+        errors.push(`${url}: ${e && e.message ? e.message : e}`);
+      }
+    }
+    throw new Error(`wake-core: could not load ${what} (tried ${errors.join(" | ")})`);
+  };
+}
+class WakeCore {
+  /**
+   * @param ort  onnxruntime module (web or node)
+   * @param bundles [{ manifest: rawManifestObject, baseUrl: string }]
+   * @param opts { overrides, extraDirs, useVerifier=true, enrollment: {name: json},
+   *               globalRefractoryMs, sensitivity (0..1, 0.5 = manifest point),
+   *               loadSession (from makeSessionLoader), sessionOptions,
+   *               optionalVerifier=false (true: a verifier that fails to load is skipped with a warning) }
+   */
+  static async create(ort2, bundles, opts = {}) {
+    const load = opts.loadSession || makeSessionLoader(ort2, { sessionOptions: opts.sessionOptions });
+    const extra = opts.extraDirs || [];
+    const shift = sensitivityToShift(opts.sensitivity);
+    const groups = /* @__PURE__ */ new Map();
+    const deciders = [];
+    const decGroup = [];
+    for (const b of bundles) {
+      let man = normalizeManifest(b.manifest);
+      man = applyOverrides(man, opts.overrides);
+      const base = b.baseUrl || ".";
+      const mel = await load(fileCandidates(base, man.frontend.melspectrogram, extra), "melspectrogram");
+      const emb = await load(fileCandidates(base, man.frontend.embedding, extra), "embedding");
+      const rt = man.runtime_contract;
+      const vadOn = !!(man.decision.vad && man.decision.vad.enabled);
+      const vad = vadOn ? await load(fileCandidates(base, man.decision.vad.model, extra), "silero_vad") : null;
+      let ver = null;
+      const vm = man.verifier;
+      if (opts.useVerifier !== false && vm && vm.file) {
+        try {
+          const vs = await load(fileCandidates(base, vm.file, []), "verifier");
+          ver = new OnnxVerifier(ort2, vs.session, vm.threshold, vm.window || 24);
+        } catch (e) {
+          if (!opts.optionalVerifier) throw e;
+          (opts.logger || console).warn(`[wake-core] ${man.model_name}: verifier unavailable, running without it`, e);
+        }
+      }
+      let enr = null;
+      if (opts.enrollment && opts.enrollment[man.model_name]) {
+        enr = new EnrollmentVerifier(opts.enrollment[man.model_name]);
+      }
+      const key = JSON.stringify([
+        mel.url,
+        emb.url,
+        rt.dc_removal,
+        Number(rt.fixed_gain_db || 0),
+        !!rt.apply_agc,
+        vad ? vad.url : null
+      ]);
+      const need = Math.max(man.embedding_window | 0, ver ? ver.window : 0, enr ? enr.window : 0);
+      if (!groups.has(key)) {
+        groups.set(key, new StreamFrontend(
+          ort2,
+          { mel: mel.session, emb: emb.session, vad: vad ? vad.session : null },
+          rt,
+          Math.max(32, need)
+        ));
+      } else {
+        const fe = groups.get(key);
+        fe.embKeep = Math.max(fe.embKeep, need);
+      }
+      const head = await load(fileCandidates(base, man.head_model, []), `head of ${man.model_name}`);
+      deciders.push(new WakeDecider(ort2, man, head.session, { verifier: ver, enrollment: enr, thresholdShift: shift }));
+      decGroup.push(key);
+    }
+    return new WakeCore(groups, deciders, decGroup, opts.globalRefractoryMs);
+  }
+  constructor(groups, deciders, decGroup, globalRefractoryMs = null) {
+    this.groups = groups;
+    this.deciders = deciders;
+    this.decGroup = decGroup;
+    this.refractory = globalRefractoryMs != null ? Math.round(globalRefractoryMs / 80) : null;
+    this.reset();
+  }
+  /** 0..1, 0.5 = each bundle's calibrated operating point. */
+  setSensitivity(sensitivity) {
+    const shift = sensitivityToShift(sensitivity);
+    for (const d of this.deciders) d.setThresholdShift(shift);
+  }
+  get names() {
+    return this.deciders.map((d) => d.name);
+  }
+  reset() {
+    for (const fe of this.groups.values()) fe.reset();
+    for (const d of this.deciders) d.reset();
+    this.mute = 0;
+    this.k = 0;
+  }
+  /** One 1280-sample block in int16 scale. Strictly sequential: await each call. */
+  async process(chunk) {
+    const feats = /* @__PURE__ */ new Map();
+    for (const [key, fe] of this.groups) feats.set(key, await fe.push(chunk));
+    const scores = [];
+    for (let i = 0; i < this.deciders.length; i += 1) {
+      scores.push(await this.deciders[i].headScore(feats.get(this.decGroup[i]).emb));
+    }
+    return this.decide(feats, scores);
+  }
+  /** Decision of one block from features and scores ALREADY computed (spec §8). */
+  async decide(feats, scores) {
+    const muted = this.mute > 0;
+    const per = [];
+    const cands = [];
+    for (let i = 0; i < this.deciders.length; i += 1) {
+      const d = this.deciders[i];
+      const f = feats.get(this.decGroup[i]);
+      const r = d.stepScore(scores[i], f, muted);
+      r.wake = d.name;
+      if (r.cand) {
+        const [ok, info] = await d.verify(f.emb);
+        Object.assign(r, info);
+        r.verified = ok;
+        if (ok) cands.push({ m: logit(r.peak) - logit(r.thr_eff), d, r });
+        else if ((d.d.on_verifier_reject || "reset") === "reset") d.reset();
+      }
+      per.push(r);
+    }
+    let event = null;
+    if (cands.length) {
+      cands.sort((a, b) => b.m - a.m);
+      const { d, r } = cands[0];
+      r.fired = true;
+      event = {
+        wake: d.name,
+        frame: this.k,
+        t_s: Math.round((this.k + 1) * CHUNK / SR * 1e3) / 1e3,
+        score: r.score,
+        peak: r.peak,
+        thr_eff: r.thr_eff
+      };
+      for (const k of ["verifier", "enrollment"]) if (k in r) event[k] = r[k];
+      this.mute = this.refractory != null ? this.refractory : d.cooldownFrames;
+      for (const dd of this.deciders) dd.reset();
+    } else if (this.mute > 0) {
+      this.mute -= 1;
+    }
+    const f0 = feats.values().next().value;
+    const out = { frame: this.k, per_wake: per, event, features: f0 };
+    this.k += 1;
+    return out;
+  }
+}
+function sensitivityToShift(sensitivity) {
+  if (sensitivity == null || !Number.isFinite(Number(sensitivity))) return 0;
+  const s = Math.min(Math.max(Number(sensitivity), 0), 1);
+  return (0.5 - s) * 4;
+}
+function floatToInt16Scale(src, dst = new Float32Array(src.length)) {
+  for (let i = 0; i < src.length; i += 1) {
+    const v = src[i];
+    dst[i] = (v > 1 ? 1 : v < -1 ? -1 : v) * 32767;
+  }
+  return dst;
+}
+class WakeModelMissingError extends Error {
+  constructor(url, why) {
+    super(`wake word bundle not found at ${url}${why ? ` (${why})` : ""}`);
+    this.name = "WakeModelMissingError";
+    this.code = "WAKE_MODEL_MISSING";
+    this.url = url;
+  }
+}
+const dirOf = (u) => String(u).replace(/[?#].*$/, "").replace(/\/[^/]*$/, "");
+function bundleRef(url) {
+  const clean = String(url).replace(/[?#].*$/, "");
+  if (/\.json$/i.test(clean)) return { manifestUrl: url, baseUrl: dirOf(url) };
+  if (/\.onnx$/i.test(clean)) return { manifestUrl: `${dirOf(url)}/manifest.json`, baseUrl: dirOf(url) };
+  const base = clean.replace(/\/+$/, "");
+  return { manifestUrl: `${base}/manifest.json`, baseUrl: base };
+}
+async function loadBundleManifest(url, { fetchImpl } = {}) {
+  const { manifestUrl, baseUrl } = bundleRef(url);
+  const f = fetchImpl || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
+  if (!f) throw new Error("wake-mic: no fetch available");
+  let res;
+  try {
+    res = await f(manifestUrl, { cache: "no-cache" });
+  } catch (e) {
+    throw new WakeModelMissingError(manifestUrl, e && e.message);
+  }
+  if (!res.ok) throw new WakeModelMissingError(manifestUrl, `HTTP ${res.status}`);
+  const text = await res.text();
+  let manifest;
+  try {
+    manifest = JSON.parse(text.replace(/^﻿/, ""));
+  } catch (e) {
+    throw new WakeModelMissingError(manifestUrl, "not JSON");
+  }
+  if (!manifest || !(manifest.head || manifest.head_model)) {
+    throw new WakeModelMissingError(manifestUrl, "not an openwakeword_head_v1 bundle manifest");
+  }
+  return { manifest, baseUrl };
+}
+async function probeWakeBundle(url, opts) {
+  try {
+    await loadBundleManifest(url, opts);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+class StreamResampler {
+  constructor(srcRate, dstRate = SR) {
+    this.step = srcRate / dstRate;
+    this.pos = 0;
+    this.prev = 0;
+  }
+  push(x) {
+    if (this.step === 1) return x;
+    const out = [];
+    let { pos } = this;
+    const n = x.length;
+    while (pos < n) {
+      const i0 = Math.floor(pos);
+      const frac = pos - i0;
+      const a = i0 === 0 ? this.prev : x[i0 - 1];
+      const b = x[i0];
+      out.push(a + (b - a) * frac);
+      pos += this.step;
+    }
+    this.pos = pos - n;
+    this.prev = n ? x[n - 1] : this.prev;
+    return Float32Array.from(out);
+  }
+}
+const WORKLET_SRC = `
+class WakeCoreCapture extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Float32Array(1024); this.n = 0; }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (ch) {
+      for (let i = 0; i < ch.length; i += 1) {
+        this.buf[this.n++] = ch[i];
+        if (this.n === this.buf.length) { this.port.postMessage(this.buf); this.buf = new Float32Array(1024); this.n = 0; }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('wake-core-capture', WakeCoreCapture);
+`;
+class WakeCoreListener {
+  constructor() {
+    this.core = null;
+    this.ort = null;
+    this.listening = false;
+    this.queue = [];
+    this.pumping = false;
+    this.maxBacklogBlocks = 375;
+    this.stats = { blocks: 0, backlogMax: 0, overruns: 0, captureRate: null, worklet: null };
+    this._pending = new Float32Array(0);
+    this._gen = 0;
+  }
+  /**
+   * @param {object} o
+   * @param o.ort              onnxruntime-web module
+   * @param o.bundles          bundle refs (folder, manifest.json or head .onnx URL), or
+   *                           already-loaded [{ manifest, baseUrl }]
+   * @param o.frontendBaseUrl  shared front-ends / Silero folder (e.g. '/models/wakeword')
+   * @param o.sensitivity      0..1 (0.5 = calibrated point)
+   * @param o.coreOptions      extra WakeCore.create options (overrides, globalRefractoryMs, ...)
+   */
+  async load({ ort: ort2, bundles, frontendBaseUrl, sensitivity, coreOptions = {}, fetchImpl } = {}) {
+    if (!ort2) throw new Error("wake-mic: onnxruntime-web module required");
+    const list = (Array.isArray(bundles) ? bundles : [bundles]).filter(Boolean);
+    if (!list.length) throw new Error("wake-mic: no wake word bundle given");
+    const loaded = [];
+    for (const b of list) {
+      loaded.push(typeof b === "string" ? await loadBundleManifest(b, { fetchImpl }) : b);
+    }
+    this.ort = ort2;
+    this.bundles = loaded;
+    this.core = await WakeCore.create(ort2, loaded, {
+      extraDirs: frontendBaseUrl ? [frontendBaseUrl] : [],
+      sensitivity,
+      loadSession: makeSessionLoader(ort2, { sessionOptions: { executionProviders: ["wasm"], graphOptimizationLevel: "all" } }),
+      ...coreOptions
+    });
+    return this.core;
+  }
+  setSensitivity(s) {
+    if (this.core) this.core.setSensitivity(s);
+  }
+  isListening() {
+    return this.listening;
+  }
+  async start({ deviceId, onWake, onScore, onError, onBlock } = {}) {
+    if (this.listening) return true;
+    if (!this.core) throw new Error("wake-mic: load() first");
+    this.onWake = onWake;
+    this.onScore = onScore;
+    this.onError = onError;
+    this.onBlock = onBlock;
+    const gen = ++this._gen;
+    try {
+      const audio = {
+        channelCount: 1,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false
+      };
+      try {
+        this.stream = await navigator.mediaDevices.getUserMedia({
+          audio: deviceId ? { ...audio, deviceId: { exact: deviceId } } : audio
+        });
+      } catch (e) {
+        if (!deviceId || e && e.name === "NotAllowedError") throw e;
+        this.stream = await navigator.mediaDevices.getUserMedia({ audio });
+      }
+      if (gen !== this._gen) {
+        this._stopTracks();
+        return false;
+      }
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      try {
+        this.ctx = new Ctx({ sampleRate: SR });
+        this.source = this.ctx.createMediaStreamSource(this.stream);
+      } catch (e) {
+        try {
+          if (this.ctx) this.ctx.close();
+        } catch (_) {
+        }
+        this.ctx = new Ctx();
+        this.source = this.ctx.createMediaStreamSource(this.stream);
+      }
+      this.stats.captureRate = this.ctx.sampleRate;
+      this.resampler = new StreamResampler(this.ctx.sampleRate, SR);
+      this.sink = this.ctx.createGain();
+      this.sink.gain.value = 0;
+      this.sink.connect(this.ctx.destination);
+      await this._connectCapture();
+      this.core.reset();
+      this.queue = [];
+      this._pending = new Float32Array(0);
+      this.listening = true;
+      this._resumeWhenAllowed();
+      return true;
+    } catch (err) {
+      this.stop();
+      if (this.onError) this.onError(err);
+      else throw err;
+      return false;
+    }
+  }
+  async _connectCapture() {
+    const onSamples = (x) => this._onSamples(x);
+    if (this.ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+      let url = null;
+      try {
+        url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "application/javascript" }));
+        await this.ctx.audioWorklet.addModule(url);
+        this.node = new AudioWorkletNode(this.ctx, "wake-core-capture", { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 });
+        this.node.port.onmessage = (ev) => onSamples(ev.data);
+        this.source.connect(this.node);
+        this.node.connect(this.sink);
+        this.stats.worklet = true;
+        return;
+      } catch (e) {
+        this.node = null;
+      } finally {
+        if (url) URL.revokeObjectURL(url);
+      }
+    }
+    this.node = this.ctx.createScriptProcessor(2048, 1, 1);
+    this.node.onaudioprocess = (ev) => onSamples(new Float32Array(ev.inputBuffer.getChannelData(0)));
+    this.source.connect(this.node);
+    this.node.connect(this.sink);
+    this.stats.worklet = false;
+  }
+  /** Autoplay policy: a context created without a user gesture starts suspended. */
+  _resumeWhenAllowed() {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== "suspended") return;
+    ctx.resume().catch(() => {
+    });
+    const resume = () => {
+      if (this.ctx === ctx && ctx.state === "suspended") ctx.resume().catch(() => {
+      });
+      window.removeEventListener("pointerdown", resume, true);
+      window.removeEventListener("keydown", resume, true);
+    };
+    window.addEventListener("pointerdown", resume, true);
+    window.addEventListener("keydown", resume, true);
+  }
+  _onSamples(x) {
+    if (!this.listening) return;
+    const y = this.resampler.push(x);
+    const merged = new Float32Array(this._pending.length + y.length);
+    merged.set(this._pending, 0);
+    merged.set(y, this._pending.length);
+    let off = 0;
+    while (merged.length - off >= CHUNK) {
+      this.queue.push(floatToInt16Scale(merged.subarray(off, off + CHUNK)));
+      off += CHUNK;
+    }
+    this._pending = merged.slice(off);
+    if (this.queue.length > this.maxBacklogBlocks) {
+      this.stats.overruns += 1;
+      this.queue = [];
+      this.core.reset();
+      return;
+    }
+    if (this.queue.length > this.stats.backlogMax) this.stats.backlogMax = this.queue.length;
+    this._pump();
+  }
+  async _pump() {
+    if (this.pumping) return;
+    this.pumping = true;
+    const gen = this._gen;
+    try {
+      while (this.queue.length && this.listening && gen === this._gen) {
+        const block = this.queue.shift();
+        const o = await this.core.process(block);
+        this.stats.blocks += 1;
+        if (this.onBlock) this.onBlock(o);
+        if (this.onScore) {
+          let best = null;
+          for (const r of o.per_wake) if (r.score != null && (best == null || r.score > best)) best = r.score;
+          if (best != null) this.onScore(best, o.per_wake);
+        }
+        if (o.event && this.onWake) this.onWake(o.event);
+      }
+    } catch (err) {
+      if (this.onError) this.onError(err);
+    } finally {
+      this.pumping = false;
+    }
+  }
+  _stopTracks() {
+    try {
+      if (this.stream) this.stream.getTracks().forEach((t) => t.stop());
+    } catch (_) {
+    }
+    this.stream = null;
+  }
+  stop() {
+    this.listening = false;
+    this._gen += 1;
+    try {
+      if (this.node) {
+        this.node.disconnect();
+        if (this.node.port) this.node.port.onmessage = null;
+      }
+    } catch (_) {
+    }
+    try {
+      if (this.source) this.source.disconnect();
+    } catch (_) {
+    }
+    try {
+      if (this.sink) this.sink.disconnect();
+    } catch (_) {
+    }
+    this._stopTracks();
+    try {
+      if (this.ctx) this.ctx.close();
+    } catch (_) {
+    }
+    this.node = null;
+    this.source = null;
+    this.sink = null;
+    this.ctx = null;
+    this.queue = [];
+    if (this.core) this.core.reset();
+  }
+  dispose() {
+    this.stop();
+    this.core = null;
+  }
+}
 let ortPromise = null;
 const loadOrt = () => {
   if (ortPromise) return ortPromise;
@@ -17532,25 +18469,19 @@ const loadOrt = () => {
 };
 class WakeWordEngine {
   constructor() {
-    this.session = null;
-    this.audioContext = null;
-    this.stream = null;
-    this.processor = null;
-    this.source = null;
-    this.isListening = false;
-    this.threshold = 0.5;
+    this.listener = new WakeCoreListener();
+    this.loadedKey = null;
     this.onDetect = null;
     this.onError = null;
     this.onScore = null;
-    this.audioBuffer = [];
     this.wasmPaths = void 0;
   }
   /**
-   * Load the ONNX wake-word model.
-   * @param {string} modelPath URL to the .onnx model
-   * @param {{ wasmPaths?: string }} [options]
+   * Load a wake-word bundle (or several, OR mode).
+   * @param {string|string[]} modelUrl bundle folder / manifest.json / head .onnx URL(s)
+   * @param {{ wasmPaths?: string, frontendBaseUrl?: string, sensitivity?: number }} [options]
    */
-  async loadModel(modelPath, options = {}) {
+  async loadModel(modelUrl, options = {}) {
     const ort2 = await loadOrt();
     if (options.wasmPaths !== void 0) this.wasmPaths = options.wasmPaths;
     if (this.wasmPaths !== void 0) ort2.env.wasm.wasmPaths = this.wasmPaths;
@@ -17558,128 +18489,69 @@ class WakeWordEngine {
       ort2.env.wasm.numThreads = 1;
     } catch (e) {
     }
-    this.session = await ort2.InferenceSession.create(modelPath, {
-      executionProviders: ["wasm"],
-      graphOptimizationLevel: "all"
-    });
-    return this.session;
+    const bundles = Array.isArray(modelUrl) ? modelUrl : [modelUrl];
+    const key = JSON.stringify([bundles, options.frontendBaseUrl || null]);
+    if (this.loadedKey !== key) {
+      this.loadedKey = null;
+      await this.listener.load({
+        ort: ort2,
+        bundles,
+        frontendBaseUrl: options.frontendBaseUrl,
+        sensitivity: options.sensitivity
+      });
+      this.loadedKey = key;
+    } else if (options.sensitivity !== void 0) {
+      this.listener.setSensitivity(options.sensitivity);
+    }
+    return this.listener.core;
   }
   isModelLoaded() {
-    return this.session !== null;
+    return this.loadedKey !== null;
   }
   isCurrentlyListening() {
-    return this.isListening;
+    return this.listener.isListening();
+  }
+  /** Names of the loaded wake words (OR mode = several). */
+  getWakeWords() {
+    return this.listener.core ? this.listener.core.names : [];
   }
   /**
    * Start mic capture + inference loop.
-   * @param {{ threshold:number, onDetect:()=>void, onError?:(e:Error)=>void, onScore?:(n:number)=>void }} config
+   * @param {{ threshold?:number, deviceId?:string, onDetect:(ev)=>void, onError?:(e:Error)=>void, onScore?:(n:number)=>void }} config
+   *   `threshold` = sensitivity 0..1 (0.5 = calibrated point).
    * @returns {Promise<boolean>}
    */
-  async startListening(config) {
-    if (this.isListening) return true;
-    if (!this.session) {
+  async startListening(config = {}) {
+    if (this.listener.isListening()) return true;
+    if (!this.isModelLoaded()) {
       const err = new Error("Wake-word model not loaded. Call loadModel() first.");
       if (config.onError) config.onError(err);
       return false;
     }
-    this.threshold = config.threshold ?? 0.5;
+    if (config.threshold !== void 0) this.listener.setSensitivity(config.threshold);
     this.onDetect = config.onDetect || null;
     this.onError = config.onError || null;
     this.onScore = config.onScore || null;
-    try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          sampleRate: SAMPLE_RATE,
-          echoCancellation: true,
-          noiseSuppression: true
-        }
-      });
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      this.audioContext = new Ctx({ sampleRate: SAMPLE_RATE });
-      this.source = this.audioContext.createMediaStreamSource(this.stream);
-      this.processor = this.audioContext.createScriptProcessor(FRAME_SIZE, 1, 1);
-      this.processor.onaudioprocess = async (e) => {
-        if (!this.isListening) return;
-        const input = e.inputBuffer.getChannelData(0);
-        this.audioBuffer.push(new Float32Array(input));
-        if (this.audioBuffer.length >= FRAMES_PER_INFERENCE) {
-          const full = this._concat(this.audioBuffer);
-          this.audioBuffer = [];
-          try {
-            const score = await this._inference(full);
-            if (this.onScore) this.onScore(score);
-            if (score > this.threshold && this.onDetect) this.onDetect(score);
-          } catch (err) {
-            if (this.onError) this.onError(err);
-          }
-        }
-      };
-      this.source.connect(this.processor);
-      this.processor.connect(this.audioContext.destination);
-      this.isListening = true;
-      return true;
-    } catch (err) {
-      if (this.onError) this.onError(err);
-      await this.stopListening();
-      return false;
-    }
+    return this.listener.start({
+      deviceId: config.deviceId,
+      onWake: (ev) => {
+        if (this.onDetect) this.onDetect(ev);
+      },
+      onScore: (s) => {
+        if (this.onScore) this.onScore(s);
+      },
+      onError: (e) => {
+        if (this.onError) this.onError(e);
+      }
+    });
   }
   async stopListening() {
-    this.isListening = false;
-    if (this.processor) {
-      try {
-        this.processor.disconnect();
-      } catch (e) {
-      }
-      this.processor.onaudioprocess = null;
-      this.processor = null;
-    }
-    if (this.source) {
-      try {
-        this.source.disconnect();
-      } catch (e) {
-      }
-      this.source = null;
-    }
-    if (this.audioContext) {
-      try {
-        await this.audioContext.close();
-      } catch (e) {
-      }
-      this.audioContext = null;
-    }
-    if (this.stream) {
-      this.stream.getTracks().forEach((t) => t.stop());
-      this.stream = null;
-    }
-    this.audioBuffer = [];
+    this.listener.stop();
   }
   async dispose() {
-    await this.stopListening();
-    this.session = null;
-  }
-  _concat(buffers) {
-    const total = buffers.reduce((s, b) => s + b.length, 0);
-    const out = new Float32Array(total);
-    let offset = 0;
-    for (const b of buffers) {
-      out.set(b, offset);
-      offset += b.length;
-    }
-    return out;
-  }
-  async _inference(audio) {
-    const ort2 = await loadOrt();
-    const tensor = new ort2.Tensor("float32", audio, [1, audio.length]);
-    const feeds = {};
-    feeds[this.session.inputNames[0]] = tensor;
-    const results = await this.session.run(feeds);
-    const output = results[this.session.outputNames[0]];
-    const data = output.data;
-    let max = 0;
-    for (let i = 0; i < data.length; i++) if (data[i] > max) max = data[i];
-    return max;
+    this.listener.dispose();
+    this.listener = new WakeCoreListener();
+    this.loadedKey = null;
   }
 }
 let _instance = null;
@@ -17700,6 +18572,7 @@ const useWakeWord = ({
   modelUrl = null,
   threshold = 0.5,
   wasmPaths = void 0,
+  frontendBaseUrl = void 0,
   onWake,
   onError,
   onScore
@@ -17721,17 +18594,18 @@ const useWakeWord = ({
   useEffect(() => {
     onScoreRef.current = onScore;
   }, [onScore]);
+  const modelKey = Array.isArray(modelUrl) ? modelUrl.join("|") : modelUrl || "";
+  const thresholdRef = useRef(threshold);
+  thresholdRef.current = threshold;
   const getEngine = useCallback(() => {
     if (!engineRef.current) engineRef.current = new WakeWordEngine();
     return engineRef.current;
   }, []);
   const load = useCallback(async () => {
-    if (!modelUrl) return false;
+    if (!modelKey) return false;
     try {
       const engine2 = getEngine();
-      if (!engine2.isModelLoaded()) {
-        await engine2.loadModel(modelUrl, { wasmPaths });
-      }
+      await engine2.loadModel(modelUrl, { wasmPaths, frontendBaseUrl, sensitivity: thresholdRef.current });
       setIsLoaded(true);
       setError(null);
       return true;
@@ -17741,16 +18615,16 @@ const useWakeWord = ({
       if (onErrorRef.current) onErrorRef.current(err);
       return false;
     }
-  }, [modelUrl, wasmPaths, getEngine]);
+  }, [modelKey, wasmPaths, frontendBaseUrl, getEngine]);
   const start = useCallback(async () => {
-    if (!modelUrl) return false;
+    if (!modelKey) return false;
     const ok = await load();
     if (!ok) return false;
     const engine2 = getEngine();
     const started = await engine2.startListening({
-      threshold,
-      onDetect: () => {
-        if (onWakeRef.current) onWakeRef.current();
+      threshold: thresholdRef.current,
+      onDetect: (ev) => {
+        if (onWakeRef.current) onWakeRef.current(ev);
       },
       onError: (err) => {
         setError(err);
@@ -17763,13 +18637,13 @@ const useWakeWord = ({
     });
     setIsListening(started);
     return started;
-  }, [modelUrl, threshold, load, getEngine]);
+  }, [modelKey, load, getEngine]);
   const stop = useCallback(async () => {
     if (engineRef.current) await engineRef.current.stopListening();
     setIsListening(false);
   }, []);
   useEffect(() => {
-    if (enabled && modelUrl) {
+    if (enabled && modelKey) {
       start().catch(() => {
       });
     } else {
@@ -17780,7 +18654,10 @@ const useWakeWord = ({
       stop().catch(() => {
       });
     };
-  }, [enabled, modelUrl, threshold]);
+  }, [enabled, modelKey, frontendBaseUrl]);
+  useEffect(() => {
+    if (engineRef.current && engineRef.current.listener) engineRef.current.listener.setSensitivity(threshold);
+  }, [threshold]);
   useEffect(() => () => {
     if (engineRef.current) engineRef.current.dispose().catch(() => {
     });
@@ -18423,6 +19300,7 @@ const AvatarChatbotWidget = ({
   wakeWordModelUrl = null,
   wakeWordThreshold = 0.5,
   wakeWordWasmPaths = void 0,
+  wakeWordFrontendBaseUrl = void 0,
   onWake = null,
   // ---- External control (postMessage) ----
   enablePostMessageControl = false,
@@ -18993,12 +19871,13 @@ const AvatarChatbotWidget = ({
     };
   }, [ensurePiperPreload]);
   useWakeWord({
-    enabled: wakeWordEnabled && !!wakeWordModelUrl,
+    enabled: wakeWordEnabled && !!(Array.isArray(wakeWordModelUrl) ? wakeWordModelUrl.length : wakeWordModelUrl),
     modelUrl: wakeWordModelUrl,
     threshold: wakeWordThreshold,
     wasmPaths: wakeWordWasmPaths,
-    onWake: () => {
-      if (onWake) onWake();
+    frontendBaseUrl: wakeWordFrontendBaseUrl,
+    onWake: (ev) => {
+      if (onWake) onWake(ev);
       else if (wakeTriggerRef.current) wakeTriggerRef.current();
     },
     onError: (err) => console.warn("[AvatarChatbot] Wake word error:", err)
@@ -21157,8 +22036,8 @@ const CHATBOT_TEMPLATES = [
       enableTTS: true,
       ttsProvider: "piper",
       ttsLang: "pt-BR",
-      piperModelUrl: "https://seguranca.ropeco-rv.workers.dev/models/pt_BR-nanda-medium.onnx",
-      piperModelConfigUrl: "https://seguranca.ropeco-rv.workers.dev/models/pt_BR-nanda-medium.onnx.json",
+      piperModelUrl: "https://huggingface.co/rhasspy/piper-voices/resolve/main/pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx",
+      piperModelConfigUrl: "https://huggingface.co/rhasspy/piper-voices/resolve/main/pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx.json",
       enableSTT: true,
       sttProvider: "browser",
       sttLang: "pt-BR"
@@ -21172,73 +22051,75 @@ const CHATBOT_TEMPLATE_BY_ID = CHATBOT_TEMPLATES.reduce((acc, t) => {
 }, {});
 const HUMAN_INBOX_PROTOCOL = 1;
 export {
-  getStringList as $,
+  getString as $,
   AniaAvatar as A,
   BUILTIN_PLUGINS as B,
   CHATBOT_TEMPLATES as C,
   DEFAULT_LIP_SYNC_SERVER_URL as D,
-  fetchLipSyncConfigById as E,
+  fetchLipSyncConfig as E,
   FALLBACK_LOCALE as F,
-  findClosedFrame as G,
+  fetchLipSyncConfigById as G,
   HUMAN_INBOX_PROTOCOL as H,
-  getNode as I,
-  initialState as J,
-  interpolate as K,
+  findClosedFrame as I,
+  getNode as J,
+  initialState as K,
   LipAnimator as L,
-  nodeInput as M,
-  flowReducer as N,
-  resolvePrompt as O,
+  interpolate as M,
+  nodeInput as N,
+  flowReducer as O,
   PLUGIN_KINDS as P,
-  validateInput as Q,
-  visibleOptions as R,
+  resolvePrompt as Q,
+  validateInput as R,
   SECTIONS as S,
   TTS_PROVIDER_TO_PLUGIN as T,
-  getCacheStats as U,
-  getCachedAvatar as V,
-  WakeWordEngine as W,
-  getDefaultRegistry as X,
-  getDeviceId as Y,
-  getPiperStatus as Z,
-  getString as _,
+  visibleOptions as U,
+  getCacheStats as V,
+  WakeModelMissingError as W,
+  getCachedAvatar as X,
+  getDefaultRegistry as Y,
+  getDeviceId as Z,
+  getPiperStatus as _,
   AvatarChatbot as a,
-  getWakeWordEngine as a0,
-  hasLocale as a1,
-  initPiper as a2,
-  inspectAvatarFrames as a3,
-  installPostMessageControl as a4,
-  isPlainMarketAnia as a5,
-  isWakeWordSupported as a6,
-  listLipSyncConfigs as a7,
-  matchesHotkey as a8,
-  parseCommandLine as a9,
-  useWakeWord as aA,
-  validatePlugin as aB,
-  parseHotkey as aa,
-  parseLipSyncConfig as ab,
-  piperSynthesize as ac,
-  playActionAudio as ad,
-  preloadPiper as ae,
-  registerBuiltins as af,
-  resetDeviceId as ag,
-  scoreLipSyncConfig as ah,
-  setCachedAvatar as ai,
-  stripMarkdown as aj,
-  sttBrowserPlugin as ak,
-  sttGooglePlugin as al,
-  ttsAzurePlugin as am,
-  ttsBrowserPlugin as an,
-  ttsElevenLabsPlugin as ao,
-  ttsGooglePlugin as ap,
-  ttsPiperPlugin as aq,
-  ttsTiktokPlugin as ar,
-  useActionFrames as as,
-  useAniaAvatarRef as at,
-  useChatbot as au,
-  useFlowEngine as av,
-  useLipSync as aw,
-  usePlugins as ax,
-  useSpeechRecognition as ay,
-  useTTSDetection as az,
+  getStringList as a0,
+  getWakeWordEngine as a1,
+  hasLocale as a2,
+  initPiper as a3,
+  inspectAvatarFrames as a4,
+  installPostMessageControl as a5,
+  isPlainMarketAnia as a6,
+  isWakeWordSupported as a7,
+  listLipSyncConfigs as a8,
+  matchesHotkey as a9,
+  useSpeechRecognition as aA,
+  useTTSDetection as aB,
+  useWakeWord as aC,
+  validatePlugin as aD,
+  parseCommandLine as aa,
+  parseHotkey as ab,
+  parseLipSyncConfig as ac,
+  piperSynthesize as ad,
+  playActionAudio as ae,
+  preloadPiper as af,
+  probeWakeBundle as ag,
+  registerBuiltins as ah,
+  resetDeviceId as ai,
+  scoreLipSyncConfig as aj,
+  setCachedAvatar as ak,
+  stripMarkdown as al,
+  sttBrowserPlugin as am,
+  sttGooglePlugin as an,
+  ttsAzurePlugin as ao,
+  ttsBrowserPlugin as ap,
+  ttsElevenLabsPlugin as aq,
+  ttsGooglePlugin as ar,
+  ttsPiperPlugin as as,
+  ttsTiktokPlugin as at,
+  useActionFrames as au,
+  useAniaAvatarRef as av,
+  useChatbot as aw,
+  useFlowEngine as ax,
+  useLipSync as ay,
+  usePlugins as az,
   AvatarConfigurator as b,
   CHATBOT_TEMPLATE_BY_ID as c,
   COMMAND_LIST as d,
@@ -21247,21 +22128,21 @@ export {
   LipSyncDsp as g,
   PluginRegistry as h,
   STT_PROVIDER_TO_PLUGIN as i,
-  actionAudioPlugin as j,
-  availableLocales as k,
-  buildOpennessMap as l,
-  checkPiperStatus as m,
-  clearAvatarCache as n,
-  computeContentHash as o,
-  toJSON as p,
-  toJSX as q,
-  createTranslator as r,
-  decryptAniaFile as s,
+  WakeWordEngine as j,
+  actionAudioPlugin as k,
+  availableLocales as l,
+  buildOpennessMap as m,
+  checkPiperStatus as n,
+  clearAvatarCache as o,
+  computeContentHash as p,
+  toJSON as q,
+  toJSX as r,
+  createTranslator as s,
   toExportProps as t,
-  deleteCachedAvatar as u,
+  decryptAniaFile as u,
   visemesFromBands as v,
-  disposePiper as w,
-  executeCommand as x,
-  fetchBestLipSyncConfig as y,
-  fetchLipSyncConfig as z
+  deleteCachedAvatar as w,
+  disposePiper as x,
+  executeCommand as y,
+  fetchBestLipSyncConfig as z
 };

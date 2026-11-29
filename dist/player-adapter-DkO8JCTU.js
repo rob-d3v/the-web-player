@@ -1,5 +1,5 @@
 import { createAvatar3DViewer } from "./three.js";
-import { v as visemesFromBands } from "./index-CGjXrA7F.js";
+import { v as visemesFromBands } from "./index-zVF92NxQ.js";
 function create3DPlayerAdapter(container, { getRms = () => 0, getBands = () => null } = {}) {
   const viewer = createAvatar3DViewer(container);
   let disposed = false, frameId = 0, info = null, active = null, talking = false;
