@@ -230,6 +230,10 @@ export interface AvatarChatbotProps extends AniaAvatarProps {
   transparentChat?: boolean;
   // Piper TTS (browser ONNX)
   piperModelUrl?: string;
+  /** Language of `piperModelUrl`. Defaults to the language in its file name, then pt-BR. */
+  piperModelLang?: string;
+  /** One Piper model per language, e.g. `{ en: { modelUrl, configUrl } }`. */
+  piperVoices?: Record<string, { modelUrl: string; configUrl?: string }>;
   piperModelConfigUrl?: string;
   piperPitch?: number;
   piperSpeed?: number;

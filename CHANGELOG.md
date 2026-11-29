@@ -2,6 +2,35 @@
 
 All notable changes to `ania-avatar-react` are documented here.
 
+## 1.21.0 — 2026-11-29
+
+### Fixed
+- **Quiet avatar no longer freezes.** The runtime's idle cycler stopped on the first idle frame whenever the `.ania` had `reverse` set on the idle (`reverse_idle_selected`): the reverse branch decremented every tick and was clamped back to the low end forever. Measured on housestudio.diatech.solutions: controller frame 0 for minutes, zero draws on the avatar canvas. aniamodels.shop looked fine only because its default avatar has `reverse` off. Runtime ext `2.2.0-pingpong` cycles idle and talk like the desktop Ania Player: ping-pong inside the range, `reverse` only picks the starting direction, no jump from the last frame back to the first.
+- A mode switch with no start positions enters the new range at its low end instead of walking through the other range's frames.
+- The player draws the current frame when playback starts. Before, frame 0 was only drawn once the animation moved, so a held idle would have left the canvas blank.
+
+### Changed
+- `AniaAvatar` pauses the frame loop only when the avatar cannot be seen — hidden tab, or out of the viewport (IntersectionObserver) — and resumes when it is visible again. The 30 s keepalive no longer restarts an avatar that is off screen. A visible avatar, minimized or not, always animates.
+- `prefers-reduced-motion: reduce` holds the quiet avatar still in the runtime; speech and actions still move.
+- `player-runtime/verify.mjs` checks the ping-pong (with and without reverse), the old freeze against the reference bundle, and reduced motion.
+
+## 1.20.1 — 2026-11-05
+
+### Fixed
+- `piperModelLang` now defaults to the language in the model file name, so an `en_US-*` model keeps speaking on an English page instead of falling back to the browser voice.
+
+## 1.20.0 — 2026-11-04
+
+### Fixed
+- Voice now follows the page language. `ttsLang` and `sttLang` default to `locale` instead of pt-BR, so an English page no longer speaks and listens in Portuguese. Passing either prop still pins it.
+- Single-language voices (`piper`, `robsvoice`) no longer read a language they do not speak: without a voice for the locale, the avatar uses the browser voice.
+- `@mediapipe/tasks-vision` is now a declared dependency. The bundle has imported it since 1.19.0, so apps that did not add it themselves failed to build.
+- `initPiper` loads the new model when the voice changes, instead of keeping the engine already in memory.
+
+### Added
+- `piperVoices` (one Piper model per language) and `piperModelLang` (language of `piperModelUrl`, default pt-BR).
+- Flows can carry `i18n: { en: { "<source text>": "<translation>" } }` for prompts and option labels. Text without an entry stays in the source language.
+
 ## 1.19.2 — 2026-10-16
 
 - **VRM 0.x de braços para baixo.** Modelos VRM 0.x (exportações antigas do VRoid, amostras CC0 do VRoid Project) ficavam com os braços para cima e acenavam espelhado: o three-vrm mantém os ossos normalizados desses modelos no referencial de antes do `rotateVRM0`. A pose procedural (idle, acenar, concordar, câmera, braços) agora inverte X e Z de cada osso normalizado nos VRM 0.x, a mesma correção do exemplo Mixamo do three-vrm. VRM 1.0 e clipes GLB não mudam. Teste: `examples/test-vrm0-pose.mjs`.

@@ -13198,16 +13198,54 @@ const AniaAvatarPlayer = forwardRef(({
       playerRef.current.setTalkingState(isTalking);
     }
   }, [isTalking]);
+  const offscreenRef = useRef(false);
+  const resumePlayer = () => {
+    const p = playerRef.current;
+    if (!p || typeof p.play !== "function") return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (offscreenRef.current) return;
+    try {
+      p.play();
+    } catch (err) {
+      console.error("[AniaAvatar] Error reactivating:", err);
+    }
+  };
+  const pausePlayer = () => {
+    const p = playerRef.current;
+    if (p && typeof p.pause === "function") {
+      try {
+        p.pause();
+      } catch (e) {
+      }
+    }
+  };
+  useEffect(() => {
+    if (!isLoaded || typeof IntersectionObserver === "undefined") return;
+    const el2 = containerRef.current;
+    if (!el2) return;
+    const io = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      const off = !entry.isIntersecting;
+      if (off === offscreenRef.current) return;
+      offscreenRef.current = off;
+      if (off) pausePlayer();
+      else resumePlayer();
+    }, { threshold: 0 });
+    io.observe(el2);
+    return () => {
+      io.disconnect();
+      offscreenRef.current = false;
+    };
+  }, [isLoaded]);
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (!document.hidden && playerRef.current) {
-        if (playerRef.current.play && typeof playerRef.current.play === "function") {
-          try {
-            playerRef.current.play();
-          } catch (err) {
-            console.error("[AniaAvatar] Error reactivating:", err);
-          }
-        }
+      if (document.hidden) {
+        pausePlayer();
+        return;
+      }
+      if (playerRef.current) {
+        resumePlayer();
         if (detectAudio && playerRef.current.animationController) {
           playerRef.current.animationController.setTalkingState(isTalking);
         }
@@ -13215,20 +13253,8 @@ const AniaAvatarPlayer = forwardRef(({
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
     const keepaliveInterval = setInterval(() => {
-      if (!document.hidden && playerRef.current && isLoaded) {
-        if (playerRef.current.play && typeof playerRef.current.play === "function") {
-          try {
-            const canvas = playerRef.current.canvas;
-            if (canvas && canvas.getContext) {
-              const ctx = canvas.getContext("2d");
-              if (ctx && playerRef.current.animationController) {
-                playerRef.current.play();
-              }
-            }
-          } catch (err) {
-            console.warn("[AniaAvatar] Keepalive failed:", err);
-          }
-        }
+      if (isLoaded && playerRef.current && playerRef.current.animationController) {
+        resumePlayer();
       }
     }, 3e4);
     return () => {
@@ -13668,7 +13694,7 @@ const AniaAvatarPlayer = forwardRef(({
     setIsLoaded(false);
     setError(null);
     playbackBasisRef.current = null;
-    import("./player-adapter-D_92zHTH.js").then(async ({ create3DPlayerAdapter }) => {
+    import("./player-adapter-Dkm2YWL9.js").then(async ({ create3DPlayerAdapter }) => {
       var _a2, _b;
       if (cancelled || !containerRef.current) return;
       adapter = create3DPlayerAdapter(containerRef.current, {
@@ -14227,6 +14253,61 @@ const AniaAvatar = forwardRef(
   ({ disabled = false, ...props }, ref) => disabled ? null : jsx(AniaAvatarPlayer, { ...props, ref })
 );
 AniaAvatar.displayName = "AniaAvatar";
+const SPEECH_TAGS = { pt: "pt-BR", en: "en-US", es: "es-ES", fr: "fr-FR", de: "de-DE", it: "it-IT" };
+const SINGLE_LANGUAGE_PROVIDERS = /* @__PURE__ */ new Set(["piper", "robsvoice"]);
+const baseOf = (tag) => String(tag || "").split(/[-_]/)[0].toLowerCase();
+function sameLanguage(a, b) {
+  return !!a && !!b && baseOf(a) === baseOf(b);
+}
+function speechLangFor(locale) {
+  if (!locale) return "pt-BR";
+  const tag = String(locale);
+  return tag.includes("-") ? tag : SPEECH_TAGS[baseOf(tag)] || tag;
+}
+function pickByLocale(map, locale) {
+  if (!map || !locale) return void 0;
+  if (map[locale] !== void 0) return map[locale];
+  const key = Object.keys(map).find((k) => sameLanguage(k, locale));
+  return key === void 0 ? void 0 : map[key];
+}
+function modelLanguage(modelUrl) {
+  const match = /(?:^|\/)([a-z]{2})_[A-Z]{2}[-.]/.exec(String(modelUrl || ""));
+  return match ? match[1] : null;
+}
+function resolveVoice({
+  locale,
+  ttsProvider = "browser",
+  piperModelUrl = null,
+  piperModelConfigUrl = null,
+  piperModelLang = null,
+  piperVoices = null,
+  robsVoiceLang = "pt-BR"
+}) {
+  const keep = { ttsProvider, piperModelUrl, piperModelConfigUrl };
+  if (!SINGLE_LANGUAGE_PROVIDERS.has(ttsProvider)) return keep;
+  if (ttsProvider === "piper") {
+    const voice = pickByLocale(piperVoices, locale);
+    if (voice && voice.modelUrl) {
+      return {
+        ttsProvider,
+        piperModelUrl: voice.modelUrl,
+        piperModelConfigUrl: voice.configUrl || null
+      };
+    }
+    const modelLang = piperModelLang || modelLanguage(piperModelUrl) || "pt-BR";
+    if (sameLanguage(modelLang, locale)) return keep;
+  } else if (sameLanguage(robsVoiceLang, locale)) {
+    return keep;
+  }
+  return { ...keep, ttsProvider: "browser" };
+}
+function flowTranslator(flow, locale, translate) {
+  const table = pickByLocale(flow && flow.i18n, locale);
+  return (text, vars) => {
+    if (table && typeof text === "string" && table[text] != null) return table[text];
+    return typeof translate === "function" ? translate(text, vars) : text;
+  };
+}
 const escapeXml = (value) => String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 const professionalTTSRequest = async (text, provider, config) => {
   try {
@@ -17808,6 +17889,8 @@ const cachePut = (key, blob) => {
   }
 };
 const initPiper = async (modelUrl, modelConfigUrl, options = {}) => {
+  const requestedVoice = modelUrl.split("/").pop().replace(".onnx", "");
+  if (currentVoiceName && currentVoiceName !== requestedVoice) disposePiper();
   if (engine && piperStatus.ready) return engine;
   if (initPromise) return initPromise;
   setStatus({ downloading: true, progress: 0, error: null, warming: true });
@@ -18189,8 +18272,9 @@ const AvatarChatbotWidget = ({
   ttsGender = "auto",
   ttsRate = 1,
   ttsPitch = 1,
-  ttsLang = "pt-BR",
-  ttsProvider = "browser",
+  // Speech language. Null follows `locale`; set it only to pin the voice.
+  ttsLang: ttsLangProp = null,
+  ttsProvider: ttsProviderProp = "browser",
   ttsApiKey = null,
   ttsApiUrl = null,
   ttsVoiceId = null,
@@ -18212,7 +18296,7 @@ const AvatarChatbotWidget = ({
   firstChunkMaxChars = 100,
   enableSTT = false,
   sttProvider = "browser",
-  sttLang = "pt-BR",
+  sttLang: sttLangProp = null,
   sttContinuous = false,
   sttInterimResults = true,
   sttApiKey = null,
@@ -18302,8 +18386,13 @@ const AvatarChatbotWidget = ({
   initialAction = null,
   initialActionLoop = false,
   // Piper TTS props
-  piperModelUrl = null,
-  piperModelConfigUrl = null,
+  piperModelUrl: piperModelUrlProp = null,
+  piperModelConfigUrl: piperModelConfigUrlProp = null,
+  // Language of the model above; null reads it from the file name, then assumes
+  // pt-BR. A page in another language uses `piperVoices` or the browser voice.
+  piperModelLang = null,
+  // One model per language: { en: { modelUrl, configUrl } }.
+  piperVoices = null,
   piperPitch = 1,
   piperSpeed = 1,
   // When true, the ~84 MB onnx model + WASM are fetched eagerly at mount
@@ -18366,6 +18455,19 @@ const AvatarChatbotWidget = ({
   onClose
 }) => {
   var _a, _b;
+  const ttsLang = ttsLangProp || speechLangFor(locale);
+  const sttLang = sttLangProp || speechLangFor(locale);
+  const { ttsProvider, piperModelUrl, piperModelConfigUrl } = useMemo(
+    () => resolveVoice({
+      locale: ttsLang,
+      ttsProvider: ttsProviderProp,
+      piperModelUrl: piperModelUrlProp,
+      piperModelConfigUrl: piperModelConfigUrlProp,
+      piperModelLang,
+      piperVoices
+    }),
+    [ttsLang, ttsProviderProp, piperModelUrlProp, piperModelConfigUrlProp, piperModelLang, piperVoices]
+  );
   const tr2 = useMemo(
     () => createTranslator(locale, messagesOverride || void 0),
     [locale, messagesOverride]
@@ -18759,6 +18861,10 @@ const AvatarChatbotWidget = ({
       ...opts
     });
   }, [enableTTS, ttsEnabled, ttsLang, ttsRate, ttsPitch, selectVoice]);
+  const flowTranslate = useMemo(
+    () => flowTranslator(activeFlow, locale, tr2.t),
+    [activeFlow, locale, tr2]
+  );
   const flow_ = useFlowEngine(activeFlow, {
     speak: flowSpeak,
     sendMessage: (text, meta) => {
@@ -18766,7 +18872,7 @@ const AvatarChatbotWidget = ({
     },
     appId,
     lang: ttsLang,
-    translate: tr2.t,
+    translate: flowTranslate,
     initialContext: initialContext || void 0,
     persist,
     persistKey: persistKey || void 0,

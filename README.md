@@ -550,6 +550,25 @@ import { AniaAvatar } from 'ania-avatar-react';
 
 Props: Same avatar/animation/callback props as AvatarChatbot.
 
+#### Idle playback (1.21.0)
+
+A quiet avatar plays its idle loop the whole time it is visible, the same way the
+desktop Ania Player does — no prop needed:
+
+- The idle **ping-pongs** inside its range (`idle_range_low..idle_range_high`) and
+  never jumps; the `.ania`'s `reverse` flag only sets the direction it starts in.
+  Talking without lip sync cycles the talk range the same way.
+- The loop **pauses** only when nobody can see it: hidden tab, or the avatar box out
+  of the viewport (IntersectionObserver). It resumes on its own when it is back.
+  The minimized badge counts as visible.
+- With `prefers-reduced-motion: reduce` the quiet avatar holds still; speech and
+  actions still animate.
+
+Requires the runtime served at `/player/aniaplayer.min.js` to be ext
+`2.2.0-pingpong` or newer (`window.AniaPlayer.EXT_VERSION`). `sync_web_player.py`
+copies it into every app's `public/player/`. Older runtimes froze any avatar whose
+`.ania` had `reverse` set on the idle.
+
 ---
 
 ## Hooks

@@ -164,6 +164,10 @@ const cachePut = (key, blob) => {
  * @param {object} options - { onProgress, onReady }
  */
 export const initPiper = async (modelUrl, modelConfigUrl, options = {}) => {
+  // A different model means the page changed language: the loaded engine cannot
+  // speak it, so it goes away instead of answering for the new voice.
+  const requestedVoice = modelUrl.split('/').pop().replace('.onnx', '');
+  if (currentVoiceName && currentVoiceName !== requestedVoice) disposePiper();
   if (engine && piperStatus.ready) return engine;
   if (initPromise) return initPromise;
 

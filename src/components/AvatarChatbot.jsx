@@ -4,6 +4,7 @@ import { Volume2, Send, Mic, MicOff, Paperclip, X, Image } from 'lucide-react';
 import { AniaAvatar } from './AniaAvatar.jsx';
 import { THEMES } from '../constants/themes.js';
 import { createTranslator } from '../i18n/index.js';
+import { speechLangFor, resolveVoice, flowTranslator } from '../i18n/speech.js';
 import { useTTSDetection } from '../hooks/useTTSDetection.js';
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition.js';
 import { useChatbot } from '../hooks/useChatbot.js';
@@ -107,8 +108,9 @@ const AvatarChatbotWidget = ({
   ttsGender = "auto",
   ttsRate = 1,
   ttsPitch = 1,
-  ttsLang = "pt-BR",
-  ttsProvider = "browser",
+  // Speech language. Null follows `locale`; set it only to pin the voice.
+  ttsLang: ttsLangProp = null,
+  ttsProvider: ttsProviderProp = "browser",
   ttsApiKey = null,
   ttsApiUrl = null,
   ttsVoiceId = null,
@@ -130,7 +132,7 @@ const AvatarChatbotWidget = ({
   firstChunkMaxChars = 100,
   enableSTT = false,
   sttProvider = "browser",
-  sttLang = "pt-BR",
+  sttLang: sttLangProp = null,
   sttContinuous = false,
   sttInterimResults = true,
   sttApiKey = null,
@@ -220,8 +222,13 @@ const AvatarChatbotWidget = ({
   initialAction = null,
   initialActionLoop = false,
   // Piper TTS props
-  piperModelUrl = null,
-  piperModelConfigUrl = null,
+  piperModelUrl: piperModelUrlProp = null,
+  piperModelConfigUrl: piperModelConfigUrlProp = null,
+  // Language of the model above; null reads it from the file name, then assumes
+  // pt-BR. A page in another language uses `piperVoices` or the browser voice.
+  piperModelLang = null,
+  // One model per language: { en: { modelUrl, configUrl } }.
+  piperVoices = null,
   piperPitch = 1,
   piperSpeed = 1,
   // When true, the ~84 MB onnx model + WASM are fetched eagerly at mount
@@ -283,6 +290,21 @@ const AvatarChatbotWidget = ({
   flowConsentKey = null,
   onClose
 }) => {
+  // Speech follows the page language; see ../i18n/speech.js.
+  const ttsLang = ttsLangProp || speechLangFor(locale);
+  const sttLang = sttLangProp || speechLangFor(locale);
+  const { ttsProvider, piperModelUrl, piperModelConfigUrl } = useMemo(
+    () => resolveVoice({
+      locale: ttsLang,
+      ttsProvider: ttsProviderProp,
+      piperModelUrl: piperModelUrlProp,
+      piperModelConfigUrl: piperModelConfigUrlProp,
+      piperModelLang,
+      piperVoices,
+    }),
+    [ttsLang, ttsProviderProp, piperModelUrlProp, piperModelConfigUrlProp, piperModelLang, piperVoices]
+  );
+
   // i18n translator (memoised on locale + override). `tr.t(key, vars)` for
   // scalar strings, `tr.list(key)` for the greeting/waiting arrays.
   const tr = useMemo(
@@ -794,6 +816,11 @@ const AvatarChatbotWidget = ({
     });
   }, [enableTTS, ttsEnabled, ttsLang, ttsRate, ttsPitch, selectVoice]);
 
+  const flowTranslate = useMemo(
+    () => flowTranslator(activeFlow, locale, tr.t),
+    [activeFlow, locale, tr]
+  );
+
   const flow_ = useFlowEngine(activeFlow, {
     speak: flowSpeak,
     sendMessage: (text, meta) => { if (sendMessageRef.current) sendMessageRef.current(text, meta); },
@@ -801,7 +828,7 @@ const AvatarChatbotWidget = ({
     messagesOverride,
     appId,
     lang: ttsLang,
-    translate: tr.t,
+    translate: flowTranslate,
     initialContext: initialContext || undefined,
     persist,
     persistKey: persistKey || undefined,

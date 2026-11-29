@@ -431,16 +431,64 @@ const AniaAvatarPlayer = forwardRef(({
     }
   }, [isTalking]);
 
+  // ===== Visibility gate: animate whenever the avatar can be seen =====
+  //
+  // A quiet avatar plays its idle loop for as long as it is on screen, like the
+  // desktop Ania Player. The frame loop stops only when nobody can see it:
+  //   - the tab is hidden (the browser also stops rAF there), or
+  //   - the avatar box is outside the viewport / has no size (IntersectionObserver).
+  // It resumes as soon as either comes back. prefers-reduced-motion is handled by
+  // the runtime (ext 2.2.0): the idle holds still while speech keeps moving.
+  //
+  // This is NOT the 1.17 "render governor" that 1.18.1 removed: nothing here
+  // pauses a visible avatar for being minimised or "idle".
+  const offscreenRef = useRef(false);
+  const resumePlayer = () => {
+    const p = playerRef.current;
+    if (!p || typeof p.play !== 'function') return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (offscreenRef.current) return;
+    try {
+      p.play();
+    } catch (err) {
+      console.error("[AniaAvatar] Error reactivating:", err);
+    }
+  };
+  const pausePlayer = () => {
+    const p = playerRef.current;
+    if (p && typeof p.pause === 'function') {
+      try { p.pause(); } catch (e) { /* player already torn down */ }
+    }
+  };
+
+  useEffect(() => {
+    if (!isLoaded || typeof IntersectionObserver === 'undefined') return;
+    const el = containerRef.current;
+    if (!el) return;
+    const io = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      const off = !entry.isIntersecting;
+      if (off === offscreenRef.current) return;
+      offscreenRef.current = off;
+      if (off) pausePlayer();
+      else resumePlayer();
+    }, { threshold: 0 });
+    io.observe(el);
+    return () => {
+      io.disconnect();
+      offscreenRef.current = false;
+    };
+  }, [isLoaded]);
+
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (!document.hidden && playerRef.current) {
-        if (playerRef.current.play && typeof playerRef.current.play === 'function') {
-          try {
-            playerRef.current.play();
-          } catch (err) {
-            console.error("[AniaAvatar] Error reactivating:", err);
-          }
-        }
+      if (document.hidden) {
+        pausePlayer();
+        return;
+      }
+      if (playerRef.current) {
+        resumePlayer();
 
         // Re-assert the talk state ONLY when this component's own audio
         // detection owns it (detectAudio mode). In chatbot/host-driven mode
@@ -454,21 +502,11 @@ const AniaAvatarPlayer = forwardRef(({
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
+    // Safety net: if anything stopped the loop while the avatar is visible,
+    // start it again. resumePlayer() is a no-op off screen or in a hidden tab.
     const keepaliveInterval = setInterval(() => {
-      if (!document.hidden && playerRef.current && isLoaded) {
-        if (playerRef.current.play && typeof playerRef.current.play === 'function') {
-          try {
-            const canvas = playerRef.current.canvas;
-            if (canvas && canvas.getContext) {
-              const ctx = canvas.getContext('2d');
-              if (ctx && playerRef.current.animationController) {
-                playerRef.current.play();
-              }
-            }
-          } catch (err) {
-            console.warn("[AniaAvatar] Keepalive failed:", err);
-          }
-        }
+      if (isLoaded && playerRef.current && playerRef.current.animationController) {
+        resumePlayer();
       }
     }, 30000);
 
