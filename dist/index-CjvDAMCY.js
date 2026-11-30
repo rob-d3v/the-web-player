@@ -12878,6 +12878,15 @@ const AniaAvatarPlayer = forwardRef(({
   // for. `false` disables it (full legacy behaviour); `{min, max}` sets a
   // custom window.
   fpsClamp = void 0,
+  /**
+   * Crossfade, in ms, on every state change of a 2D avatar (idle -> talk,
+   * talk -> idle, into and out of actions). The previous state's last frame
+   * fades out over the new one, so clips generated separately (a smiling idle,
+   * a neutral talk) do not cut. Frame timing and lip sync are unchanged.
+   * `0` (or `false`) = hard switch, as before 1.23.0. prefers-reduced-motion
+   * always switches hard. Needs runtime ext 2.3.0-crossfade or newer.
+   */
+  crossfadeMs = 120,
   startMinimized = false,
   preserveQuality = true,
   /**
@@ -13449,7 +13458,8 @@ const AniaAvatarPlayer = forwardRef(({
           audio_enabled: false,
           width: canvasWidth,
           height: canvasHeight,
-          auto_start: false
+          auto_start: false,
+          crossfade_ms: crossfadeMs === false ? 0 : crossfadeMs
         });
         player.fileData = avatarData;
         player.canvas.width = canvasWidth;
@@ -13694,7 +13704,7 @@ const AniaAvatarPlayer = forwardRef(({
     setIsLoaded(false);
     setError(null);
     playbackBasisRef.current = null;
-    import("./player-adapter-DkO8JCTU.js").then(async ({ create3DPlayerAdapter }) => {
+    import("./player-adapter-C7qeuSun.js").then(async ({ create3DPlayerAdapter }) => {
       var _a2, _b;
       if (cancelled || !containerRef.current) return;
       adapter = create3DPlayerAdapter(containerRef.current, {
@@ -13780,6 +13790,13 @@ const AniaAvatarPlayer = forwardRef(({
       cancelled = true;
     };
   }, [!!avatar3D, enableCamera3D]);
+  useEffect(() => {
+    const player = playerRef.current;
+    if (!isLoaded || !player || !player.config) return;
+    const ms2 = crossfadeMs === false ? 0 : crossfadeMs;
+    if (typeof player.setCrossfadeMs === "function") player.setCrossfadeMs(ms2);
+    else player.config.crossfade_ms = ms2;
+  }, [isLoaded, crossfadeMs]);
   useEffect(() => {
     if (!isLoaded) return;
     const ctrl = playerRef.current && playerRef.current.animationController;
@@ -19136,6 +19153,9 @@ const AvatarChatbotWidget = ({
   // consistent. `false` restores the legacy unbounded behaviour;
   // `{min, max}` sets a custom window. Forwarded to <AniaAvatar>.
   fpsClamp = void 0,
+  // Crossfade (ms) on idle/talk/action switches. undefined = AniaAvatar's
+  // default (120). 0 = hard switch. Forwarded to <AniaAvatar>.
+  crossfadeMs = void 0,
   showSpeedControls = false,
   startMinimized = false,
   preserveQuality = true,
@@ -20459,6 +20479,7 @@ const AvatarChatbotWidget = ({
       talkSpeed: speedsBelongToAvatar ? currentTalkSpeed : talkSpeed,
       autoCalculateSpeed,
       fpsClamp,
+      crossfadeMs,
       preserveQuality,
       alwaysOnTop,
       // Start minimised while the avatar is still loading — but not forever.

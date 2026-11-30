@@ -2,6 +2,20 @@
 
 All notable changes to `ania-avatar-react` are documented here.
 
+## 1.23.0 — 2026-11-30
+
+### Added
+- **Crossfade on every state change** of a 2D avatar: idle → talk, talk → idle, and into and out of actions. Idle, talk and actions are clips generated separately; their bodies match but the expression often does not (e.g. an idle that ends smiling with teeth and a talk that starts neutral), so the switch read as a cut. The renderer now draws the new state's frames normally and fades a snapshot of the previous screen over them, linearly, for `crossfadeMs` (default **120 ms**).
+- Prop `crossfadeMs` on `AniaAvatar` and `AvatarChatbot` (`0` or `false` = hard switch as before; live changes apply). Runtime: player config `crossfade_ms` and `player.setCrossfadeMs(ms)`.
+- `player-runtime/verify.mjs` checks the fade (draw order, alpha falling 1 → 0, ends on its own, honours the length, actions, `0` and reduced-motion opt-outs, one draw per frame outside the window, the lip-sync frame sequence identical with and without fades). `npm test` now runs `verify:runtime` too.
+
+### Changed
+- Runtime ext **`2.3.0-crossfade`**. The controller is untouched: same frames, same timing, same lip sync. Outside a fade `renderFrame` does the same work as the base bundle; a fade costs one canvas copy at the start and one extra `drawImage` per display frame while it lasts.
+- `prefers-reduced-motion: reduce` keeps the hard switch.
+
+### Measured
+- A production site whose avatar idles smiling and talks neutral, headless Chromium, largest canvas change between two consecutive display frames: idle → talk 7.65–7.86 → 1.17–1.61, talk → idle 6.89 → 1.02–1.61; normal idle motion is ~0.7 (median) / ~1.1 (p95).
+
 ## 1.22.0 — 2026-11-29
 
 ### Added

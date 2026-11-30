@@ -96,6 +96,13 @@ export interface AniaAvatarProps {
    * behaviour, where an `idleSpeed` of 6.4 against a 50 ms authored duration
    * played at ~128 fps). An object sets a custom window. */
   fpsClamp?: boolean | { min: number; max: number };
+  /** Crossfade, in ms, on every 2D state change (idle -> talk, talk -> idle,
+   * into and out of actions): the last frame of the previous state fades out
+   * over the new one, so separately generated clips do not cut. Frame timing
+   * and lip sync are unchanged. Default `120`. `0` or `false` = hard switch.
+   * prefers-reduced-motion always switches hard. Needs runtime ext
+   * `2.3.0-crossfade` or newer (older runtimes ignore it). */
+  crossfadeMs?: number | false;
   /** Send a stable per-browser id with every chat request so the backend can
    * keep visitors' conversations apart. Default `true`.
    *

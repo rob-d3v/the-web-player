@@ -73,6 +73,15 @@ const AniaAvatarPlayer = forwardRef(({
   // for. `false` disables it (full legacy behaviour); `{min, max}` sets a
   // custom window.
   fpsClamp = undefined,
+  /**
+   * Crossfade, in ms, on every state change of a 2D avatar (idle -> talk,
+   * talk -> idle, into and out of actions). The previous state's last frame
+   * fades out over the new one, so clips generated separately (a smiling idle,
+   * a neutral talk) do not cut. Frame timing and lip sync are unchanged.
+   * `0` (or `false`) = hard switch, as before 1.23.0. prefers-reduced-motion
+   * always switches hard. Needs runtime ext 2.3.0-crossfade or newer.
+   */
+  crossfadeMs = 120,
   startMinimized = false,
   preserveQuality = true,
   /**
@@ -792,7 +801,8 @@ const AniaAvatarPlayer = forwardRef(({
           audio_enabled: false,
           width: canvasWidth,
           height: canvasHeight,
-          auto_start: false
+          auto_start: false,
+          crossfade_ms: crossfadeMs === false ? 0 : crossfadeMs
         });
         player.fileData = avatarData;
 
@@ -1169,6 +1179,15 @@ const AniaAvatarPlayer = forwardRef(({
     import('../three/CameraControl.jsx').then((mod) => { if (!cancelled) setCameraControl3D(() => mod.default); }).catch(() => {});
     return () => { cancelled = true; };
   }, [!!avatar3D, enableCamera3D]);
+
+  // Live-apply the crossfade length (runtime ext 2.3.0+; older runtimes ignore it).
+  useEffect(() => {
+    const player = playerRef.current;
+    if (!isLoaded || !player || !player.config) return;
+    const ms = crossfadeMs === false ? 0 : crossfadeMs;
+    if (typeof player.setCrossfadeMs === 'function') player.setCrossfadeMs(ms);
+    else player.config.crossfade_ms = ms;
+  }, [isLoaded, crossfadeMs]);
 
   // Live-apply idle/talk speed when the host changes the props AFTER load — the
   // load effect above resolves speed only once at creation, so without this a

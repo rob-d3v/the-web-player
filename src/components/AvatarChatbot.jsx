@@ -95,6 +95,9 @@ const AvatarChatbotWidget = ({
   // consistent. `false` restores the legacy unbounded behaviour;
   // `{min, max}` sets a custom window. Forwarded to <AniaAvatar>.
   fpsClamp = undefined,
+  // Crossfade (ms) on idle/talk/action switches. undefined = AniaAvatar's
+  // default (120). 0 = hard switch. Forwarded to <AniaAvatar>.
+  crossfadeMs = undefined,
   showSpeedControls = false,
   startMinimized = false,
   preserveQuality = true,
@@ -1629,6 +1632,7 @@ const AvatarChatbotWidget = ({
       talkSpeed: speedsBelongToAvatar ? currentTalkSpeed : talkSpeed,
       autoCalculateSpeed,
       fpsClamp,
+      crossfadeMs,
       preserveQuality,
       alwaysOnTop,
       // Start minimised while the avatar is still loading — but not forever.

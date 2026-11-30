@@ -574,6 +574,36 @@ Requires the runtime served at `/player/aniaplayer.min.js` to be ext
 copies it into every app's `public/player/`. Older runtimes froze any avatar whose
 `.ania` had `reverse` set on the idle.
 
+#### Crossfade between states (1.23.0)
+
+Idle, talk and each action are separate clips. Body, light and clothes line up,
+but the expression often does not (an idle that ends smiling, a talk that starts
+neutral), so a hard switch reads as a cut. Since 1.23.0 every state change —
+idle → talk, talk → idle, into and out of an action — crossfades: the last screen
+of the previous state fades out over the new state's frames.
+
+```jsx
+<AniaAvatar avatarUrl="/avatar.ania" />                    {/* 120 ms, the default */}
+<AniaAvatar avatarUrl="/avatar.ania" crossfadeMs={200} />  {/* longer */}
+<AniaAvatar avatarUrl="/avatar.ania" crossfadeMs={0} />    {/* hard switch, as before */}
+```
+
+- `crossfadeMs` (default `120`, `0` or `false` turns it off; also on
+  `<AvatarChatbot />`, which forwards it). It can change after load.
+- Only the drawing changes. The frame sequence, the `.ania` and the lip sync are
+  untouched: the first talk frame is drawn at full strength under the fading
+  snapshot, so speech is not delayed.
+- Outside the fade the renderer does the same work as before. During the fade it
+  repaints once per display frame (one extra `drawImage`) so the fade is smooth.
+- `prefers-reduced-motion: reduce` always switches hard.
+- Hosts driving the runtime directly: `new AniaPlayer(el, { crossfade_ms: 120 })`
+  or `player.setCrossfadeMs(ms)`.
+
+Requires runtime ext `2.3.0-crossfade` or newer. Older runtimes ignore the prop.
+Measured on a production avatar whose idle smiles and talk is neutral: the largest
+canvas change between two display frames at the switch went from 7.7 to about
+1.3, the same size as normal idle motion.
+
 ---
 
 ## Hooks
